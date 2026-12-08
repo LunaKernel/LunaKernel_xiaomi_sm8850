@@ -16,7 +16,19 @@
 | [patch](../patches/patch.sh) → [patch_external](../patches/patch_external.sh) | 在固定 common 上应用官方回移，再接入已准备的外部组件。 |
 | [build](../patches/build.sh) | 生成配置、编译 4 KiB Image，核对目标模块、关键配置和交付件，归档审计并打包。 |
 
-常规 CI 比对 `system_dlkm.img` 的固定摘要及清单绑定，不需整包 OTA。重建清单时用**同一 OTA** 的 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm` 镜像；[提取工具](../tools/extract_xiaomi17_android17_stock_common_kmi.py)校验 `dlkm` 的 AVB 哈希树并提取 EROFS，`--avbtool` 可指定工具路径，`--common-repo` 指向 AOSP 历史仓库。镜像不进刷机包。
+常规 CI 只需已固定的 `system_dlkm.img` 和清单，不下载仅供重建的解析工具。重建时用 `bash patches/init.sh --stock-tools` 准备专用工具，另备**同一 OTA** 的四个镜像、固定工具链及分类用的 AOSP 历史提交。[提取器](../tools/extract_xiaomi17_android17_stock_common_kmi.py)先校验工具和分区摘要，再核验两份 `dlkm` 的 AVB 哈希树、提取 EROFS，生成 [vmlinux 需求](../abi/xiaomi17-android17-stock-common-abi.tsv)，用 `--module-exports-output` 同次写出[原厂模块导出清单](../abi/xiaomi17-android17-stock-module-exports.tsv)。`--avbtool` 校验工具及其运行库的固定摘要，不接受 PATH 里任意一个同名程序；`--common-repo` 须含官方标签 `android16-6.12-2026-06_r8`，不是常规 CI 的单提交检出。镜像不进刷机包。
+
+例如，四镜像放在 `evidence/os4.0.8.0/` 时，用新目录保存候选清单（`$history` 为上述历史仓，`$symvers` 为待评估内核实际编译出的五列表）：
+
+```bash
+ota=os4.0.8.0
+out=work/tmp/$ota
+python3 tools/extract_xiaomi17_android17_stock_common_kmi.py \
+  "$out/xiaomi17-android17-stock-common-abi.tsv" --ota "$ota" \
+  --module-exports-output "$out/xiaomi17-android17-stock-module-exports.tsv" \
+  --system-dlkm-image "evidence/$ota/system_dlkm.img" \
+  --common-repo "$history" --module-symvers "$symvers"
+```
 
 ## 编译策略
 
@@ -26,6 +38,6 @@
 
 ## 交付与身份
 
-从该次 Actions 运行下载 `luna-delivery-<run_id>-<attempt>`：内含**只替换 Image 的 AK3 ZIP、配套官方 Manager APK 和 `delivery.json`**。清单记录提交、构建身份和附件摘要；需要独立 Image 时从 AK3 ZIP 提取。审计 ZIP 单独下载，两类产物均保留 30 天。runner 对应目录为 `kernel_out/<build_id>/` 和 `work/audit/<build_id>/`。
+从该次 Actions 运行下载 `luna-delivery-<run_id>-<attempt>`：内含**只替换 Image 的 AK3 ZIP、配套官方 Manager APK 和 `delivery.json`**。清单记录提交、构建身份、两个附件的摘要，以及原始 Image 和审计 ZIP 的 SHA-256（`image_sha256`、`audit_sha256`）。从 AK3 ZIP 提取 Image 后，可用该值核对待验收的内核。审计 ZIP 单独下载，两类产物均保留 30 天。runner 对应目录为 `kernel_out/<build_id>/` 和 `work/audit/<build_id>/`。
 
 固定 OTA 的目标闭包不兼容会阻断打包。参考 `DRIFT` 或审计 `WARN` 记录在任务摘要和审计包的 `summary.tsv`，不要求改 pin 或重跑；宿主加速取证只记日志。Manager 缺失时恢复同摘要官方 APK 或重新审查 pin，不以本地编译件替代。构建通过仍为 `awaiting-device`；实机状态见[验证记录](VALIDATION.md)，完整边界见[项目约束](PROJECT_RULES.md)。

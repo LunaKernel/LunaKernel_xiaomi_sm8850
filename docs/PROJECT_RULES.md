@@ -29,7 +29,7 @@
 
 | 检查对象 | 判定 |
 | --- | --- |
-| 目标模块及其依赖 | 所需符号缺失、CRC 与 stock 期望不符，或 provider、导出类型、namespace、相关类型、依赖顺序、vermagic、CFI/BTF 不兼容：阻断。新增模块须与 Image 同次构建并单独验证。 |
+| 目标模块及其依赖 | 所需符号缺失、CRC 与 stock 期望不符，或 provider、导出类型、namespace、相关类型、依赖顺序、vermagic、CFI/BTF 不兼容：阻断。Image 新增导出若与应加载的原厂模块同名也阻断；无冲突的新增导出只记参考差异。新增交付模块须与 Image 同次构建并单独验证。 |
 | 启动和核心功能 | 保持架构、页大小、KMI 代际、模块版本机制，以及存储、显示、Binder、SELinux/LSM、seccomp、BPF 和设备安全路径所需的配置与语义。新增启动检查须指出具体失败机制。 |
 | 全量参考快照 | 导出、QCOM/Xiaomi 名单、STG、完整配置、`modules.order` 对照参考并归档。`DRIFT`（有差异）与 `WARN`（参考无效或审计未完成）不阻断交付，不自动更新基准。实际符号表与目标清单仍须通过硬检查。 |
 
@@ -51,7 +51,7 @@
 
 [构建说明](BUILDING.md) 给出运行入口，具体断言在 [`patches/build.sh`](../patches/build.sh)。以下要求不能用全量快照匹配代替：
 
-- **OTA 身份与 Binder**：重建清单时校验同 OTA 四分区、提取工具及 `dlkm` 的 AVB 哈希树与 EROFS 内容；常规构建校验固定 `system_dlkm.img` 的大小、SHA-256 及清单绑定。103 个 `system_dlkm` 模块中，102 个严格兼容。唯一替代是内置 Rust Binder（含 Binderfs），关闭 C Binder 及其专用 Binderfs；保留 vendor hooks 和原始 cmdline，以 `CMDLINE_EXTEND` 追加 `module_blacklist=rust_binder`。用 `modules.builtin`、`modules.order`、`System.map` 及实际 cmdline 证明替代和屏蔽。旧 `.ko` 的身份、原始需求及无导出、无依赖或反向依赖证据仍保留，不宣称可加载。
+- **OTA 身份与 Binder**：重建清单时校验同 OTA 四分区、提取工具及 `dlkm` 的 AVB 哈希树与 EROFS 内容；常规构建校验固定 `system_dlkm.img` 的大小、SHA-256 及清单绑定。103 个 `system_dlkm` 模块中，102 个纳入严格静态门禁；符号、CRC 和导出属性核验不代替实机模块加载验收。唯一替代是内置 Rust Binder（含 Binderfs），关闭 C Binder 及其专用 Binderfs；保留 vendor hooks 和原始 cmdline，以 `CMDLINE_EXTEND` 追加 `module_blacklist=rust_binder`。用 `modules.builtin`、`modules.order`、`System.map` 及实际 cmdline 证明替代和屏蔽。旧 `.ko` 的身份、原始需求及无导出、无依赖或反向依赖证据仍保留，不宣称可加载。
 - **关键配置**：只交付 4 KiB；保持 SMP、PREEMPT、模块与 BASIC/EXTENDED_MODVERSIONS、GENDWARFKSYMS、vendor hooks、IKCONFIG、CFI、Rust、BPF JIT、module BTF、MODULE_ALLOW_BTF_MISMATCH 和 FUSE BPF。关闭 `LOCALVERSION_AUTO`、`TRIM_UNUSED_KSYMS`、强制模块签名和 Full/Thin LTO。遵循 stock 写回节流（`BLK_WBT=y`、`BLK_WBT_MQ=n`）、原生 Unicode/casefold 和 F2FS `LOOKUP_PERF`。
 - **设备及安全配置**：保持 `BPF_UNPRIV_DEFAULT_OFF` 与 seccomp；普通应用应为 `Seccomp: 2`，获准 root 可为 `0`。关闭 DMA-BUF system/CMA heaps、GUNYAH_QCOM_PLATFORM、ARM_SMMU、ARM_SMMU_V3、ARM_SMMU_V3_PKVM、QCOM_IOMMU；启用 ARM_PKVM_GUEST、VFIO_PKVM_IOMMU、PKVM_PVIOMMU。LSM 槽数精确匹配启用项，BBG 占一槽，KernelSU 不额外注册。
 - **编译身份**：固定 AOSP 工具链，Clang/Rust 的 LLVM 主版本一致，保持 Rust inline helpers。AutoFDO 必须用固定 common 自带的 `kernel.afdo`，核对 blob、摘要、LLVM 可读性和实际 C/Rust sample-use 命令；不得静默回退。保持 `LTO_NONE`、Profi 单路径增广，ExtTSP 仅用于有 profile 的函数。Rust 用 softfloat，以 `-strict-align,-neon` 收尾；只对 core 启用固定前端线程数，保留 jobserver、单 CGU；早期启动 C 仍严格对齐。
