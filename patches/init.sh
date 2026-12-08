@@ -129,29 +129,27 @@ ensure_repo() {
     if ! git -C "${target_dir}" rev-parse --git-dir >/dev/null 2>&1; then
         [ ! -e "${target_dir}" ] || die "${label} 路径存在但不是 Git 仓库: ${target_dir}"
         mkdir -p "$(dirname "${target_dir}")"
-        log_step "克隆 ${label}: ${repo_url} (${branch})"
+        log_step "初始化 ${label}: ${repo_url} (${branch} @ ${commit})"
+        git init -q "${target_dir}"
         if [ "${history}" = full ]; then
-            git init -q "${target_dir}"
             git -C "${target_dir}" remote add origin "${repo_url}"
             git -C "${target_dir}" config remote.origin.promisor true
             git -C "${target_dir}" config remote.origin.partialclonefilter blob:none
-            git_network -C "${target_dir}" fetch --filter=blob:none --no-tags origin "${commit}"
-            git_network -C "${target_dir}" checkout --detach "${commit}"
         else
-            git_network clone --depth 1 --single-branch \
-                --branch "${branch}" "${repo_url}" "${target_dir}"
+            # 只取下面的固定提交；保留单分支 refspec 供后续显式补历史使用。
+            git -C "${target_dir}" remote add -t "${branch}" origin "${repo_url}"
         fi
     fi
     reject_git_object_overrides "${label}" "${target_dir}"
     verify_no_hidden_index_flags "${label}" "${target_dir}"
     actual_url="$(git -C "${target_dir}" remote get-url origin 2>/dev/null || true)"
     [ "$(normalize_git_url "${actual_url}")" = "$(normalize_git_url "${repo_url}")" ] || die "${label} remote 不匹配: ${actual_url}"
-    if ! git -C "${target_dir}" cat-file -e "${commit}^{commit}" 2>/dev/null; then
+    if ! env GIT_NO_LAZY_FETCH=1 git -C "${target_dir}" cat-file -e "${commit}^{commit}" 2>/dev/null; then
         log_step "获取 ${label} 固定 commit: ${commit}"
         if [ "${history}" = full ]; then
             git_network -C "${target_dir}" fetch --filter=blob:none --no-tags origin "${commit}"
         else
-            git_network -C "${target_dir}" fetch --depth 1 origin "${commit}"
+            git_network -C "${target_dir}" fetch --depth 1 --no-tags origin "${commit}"
         fi
     fi
     head="$(git -C "${target_dir}" rev-parse HEAD 2>/dev/null || true)"
