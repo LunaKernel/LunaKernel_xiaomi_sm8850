@@ -22,7 +22,9 @@
 # official-list classification source only, not target baseline: android16-6.12-2026-06_r8 @ 82a2ca6cbee492b7812547877238bc89e4968da4
 # classification qcom symbol list sha256: b2f04ad0a4f6cae89c159f5fb9ce2c853ed83aebcf389c30ada575b5effade73
 # classification xiaomi symbol list sha256: 207cc3d776ab6201a5180d33b60134c12fb314a987aad4fd710742b08dc5c3a6
-# extraction tools: fsck.erofs sha256:8e2308fa022c6d20e7ca6ac59634a0755f73269e8614ee0a288749929e111bae unpack_bootimg sha256:06b54dd9a07c5281778e29e234e76f6e3faee8bf0c904a5ef88fdee30eeed12e bsdtar sha256:0081c8f3e9820eae396d0117623cbe0ba4ff9081cced1cca0ab66d536c121864
+# stock module exports sha256: 4e78f2d84b3086f73ba8a406b3d765adc0c807b8c319282b069ce370cc0dceaf
+# dlkm AVB hashtrees: vendor_dlkm system_dlkm; AOSP avbtool sha256:a0633a28f085d6236d4ba431961f2b2a3cf56a7e6d024f68a71cbb2fec90b407 libc_musl.so sha256:699e9feb92aef064c9c7b3e383faebae3d7890ede42644fcbc47480e78d568c6
+# extraction tools: fsck.erofs sha256:8e2308fa022c6d20e7ca6ac59634a0755f73269e8614ee0a288749929e111bae unpack_bootimg sha256:06b54dd9a07c5281778e29e234e76f6e3faee8bf0c904a5ef88fdee30eeed12e bsdtar sha256:36419dcf28745e09bc2624687efec451d5df75b57d0b161ba7db3dd7bf1f1cf4
 # import parser: strict ELF64/AArch64 __version_ext_crcs+__version_ext_names; EXTENDED is authoritative and __versions must be its exact short-name projection
 # export/metadata parser: AOSP build-tools kmod sha256:f2a05ab58cd6ff5a3fd05d24895a2971af831ae7789fd2f1ac10203ae4958c1c; exports, name, vermagic and depends
 # import records: vendor=33279 system=5822 hard-total=38861

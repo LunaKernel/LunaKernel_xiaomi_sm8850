@@ -4,11 +4,17 @@
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
-SOURCE = (Path(__file__).resolve().parents[2] / 'patches/build.sh').read_text()
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+from stock_module_exports import IMAGES, render_manifest
+
+SOURCE = (ROOT / 'patches/build.sh').read_text()
+REFERENCE_DEFAULTS = SOURCE[SOURCE.index('\nSTAGE_CONFIG_LINES='):SOURCE.index('\nANDROID17_STOCK_ABI_FILE=')]
 DEFINITIONS = SOURCE[:SOURCE.index('\nSCRIPT_SOURCE=')]
 BEFORE_PACKAGING = SOURCE[SOURCE.index('\nverify_stage_abi\n'):
                           SOURCE.index('\nRELEASE_ARTIFACTS=()')]
@@ -26,8 +32,13 @@ class BuildSnapshotTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        images = {name: str(i) * 64 for i, name in enumerate(IMAGES)}
+        owners = render_manifest(images, {'stock_only': {('vendor', 'owner.ko')}}).decode()
+        self.write('owners.tsv', owners)
         stock = ('# Luna Kernel Xiaomi 17 Android 17 stock-common ABI evidence v5\n'
-                 '# system_dlkm.img: bytes=1 sha256:fixture\n'
+                 + ''.join(f'# {name}.img sha256: {images[name]}\n' for name in IMAGES[:-1])
+                 + f'# stock module exports sha256: {sha(owners)}\n'
+                 f'# system_dlkm.img: bytes=1 sha256:{images["system_dlkm"]}\n'
                  '# system_dlkm fingerprint: fixture\n# system_dlkm unique release: fixture\n'
                  '# normalized stock modules.order: entries=1 sha256:fixture; target module matrix is not frozen\n'
                  f'{EXPORTS[REQUIRED]}\t{REQUIRED}\n')
@@ -37,7 +48,7 @@ class BuildSnapshotTests(unittest.TestCase):
         # 旧名单仅有必要符号；r20 两项仅新列入 QCOM 名单，并非新增导出。
         self.write('gki/aarch64/symbols/xiaomi', REQUIRED + '\n')
         self.write('gki/aarch64/symbols/qcom', 'blk_crypto_profile_destroy\nblk_crypto_profile_init\n')
-        stg = 'elf_symbol {\n' * len(EXPORTS)
+        stg = ''.join('elf_symbol {\n  name: "' + name + '"\n}\n' for name in EXPORTS)
         self.write('stg.fixture', stg)
         self.write('build-tools/bin/stg', '#!/bin/bash\ncp stg.fixture "${@: -1}"\n').chmod(0o755)
         self.write('scripts/extract-ikconfig', '#!/bin/sh\ncat .config\n').chmod(0o755)
@@ -49,7 +60,8 @@ class BuildSnapshotTests(unittest.TestCase):
                         ANDROID17_STOCK_ABI_FILE='stock.tsv', ANDROID17_STOCK_ABI_SHA256=sha(stock),
                         ANDROID17_STOCK_ABI_COUNT='1', ANDROID17_STOCK_ABI_TUPLE_COUNT='1',
                         ANDROID17_STOCK_ABI_TUPLE_SHA256=sha(f'{REQUIRED}\t0x12345678\tvmlinux\tEXPORT_SYMBOL_GPL\t-\n'),
-                        ANDROID17_STOCK_SYSTEM_DLKM_SIZE='1', ANDROID17_STOCK_SYSTEM_DLKM_SHA256='fixture',
+                        HOST_WORKSPACE_DIR=str(ROOT), ANDROID17_STOCK_EXPORTS_FILE='owners.tsv',
+                        ANDROID17_STOCK_SYSTEM_DLKM_SIZE='1', ANDROID17_STOCK_SYSTEM_DLKM_SHA256=images['system_dlkm'],
                         ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT='fixture', ANDROID17_STOCK_SYSTEM_DLKM_RELEASE='fixture',
                         ANDROID17_STOCK_MODULE_COUNT='1', ANDROID17_STOCK_MODULES_ORDER_SHA256='fixture',
                         STAGE_ABI_EXPORT_COUNT='3', STAGE_ABI_ALL_EXPORT_COUNT='3', STAGE_ABI_STG_SHA256=sha(stg),
@@ -66,7 +78,7 @@ class BuildSnapshotTests(unittest.TestCase):
 
     def run_audit(self, body=BEFORE_PACKAGING):
         # 不模拟 stock 符号检查、参考比较或发布判定；仅隔离不在用例范围内的 Binder 专项验证。
-        return subprocess.run(['bash'], input=DEFINITIONS + '\nAUDIT_DRIFT_COUNT=0\n'
+        return subprocess.run(['bash'], input=DEFINITIONS + REFERENCE_DEFAULTS + '\nAUDIT_DRIFT_COUNT=0\n'
                               'verify_android17_stock_rust_binder_replacement() { :; }\n' + body,
                               cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
 
@@ -79,10 +91,12 @@ class BuildSnapshotTests(unittest.TestCase):
         self.assertIn(f'DRIFT\tvendor-kmi.full.sha256\t{self.env["VENDOR_KMI_BASELINE_SHA256"]}\t'
                       + self.env['STAGE_ABI_SHA256'], report)
         self.assertIn('MATCH\thard.stock-vmlinux-tuples.count\t1\t1', report)
+        self.assertIn('MATCH\tstg.full.count\t3\t3', report)
         self.assertIn('# drift_count=2', report)
 
     def test_bad_or_missing_references_do_not_stop_packaging(self):
-        self.env.update(STAGE_CONFIG_SHA256='', VENDOR_KMI_BASELINE_COUNT='not-a-count')
+        del self.env['STAGE_CONFIG_SHA256']
+        self.env['VENDOR_KMI_BASELINE_COUNT'] = 'not-a-count'
         result = self.run_audit()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'delivery').is_dir())
@@ -91,6 +105,15 @@ class BuildSnapshotTests(unittest.TestCase):
         self.assertIn('WARN\tvendor-kmi.full.count\t-\t', report)
         self.assertTrue((self.root / 'vendor-kmi.full.tsv').is_file())
 
+    def test_stg_matching_old_snapshot_cannot_hide_missing_current_export(self):
+        self.write('Module.symvers', self.symvers + '0xaabbccdd\tfresh\tvmlinux\tEXPORT_SYMBOL\t\n')
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'delivery').is_dir())
+        report = (self.root / 'summary.tsv').read_text()
+        self.assertIn('WARN\tstg.full\t-\t', report)
+        self.assertNotIn('MATCH\tstg.full.', report)
+
     def test_stg_failure_does_not_stop_packaging(self):
         self.write('build-tools/bin/stg', '#!/bin/sh\necho extraction-failed >&2\nexit 1\n')
         result = self.run_audit()
@@ -98,6 +121,13 @@ class BuildSnapshotTests(unittest.TestCase):
         self.assertTrue((self.root / 'delivery').is_dir())
         self.assertIn('WARN\tstg.full\t-\t', (self.root / 'summary.tsv').read_text())
         self.assertIn('extraction-failed', (self.root / 'stg.stderr').read_text())
+
+    def test_vmlinux_export_shadowing_stock_module_stops_before_packaging(self):
+        self.write('Module.symvers', self.symvers + '0xaabbccdd\tstock_only\tvmlinux\tEXPORT_SYMBOL\t\n')
+        result = self.run_audit()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stock_only (vendor:owner.ko)', result.stderr)
+        self.assertFalse((self.root / 'delivery').exists())
 
     def test_symbol_table_rejects_duplicate_providers_or_malformed_rows(self):
         required = self.symvers.splitlines(keepends=True)[-1]

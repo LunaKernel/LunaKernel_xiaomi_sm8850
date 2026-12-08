@@ -1243,6 +1243,9 @@ verify_android17_stock_abi() {
         "${ANDROID17_STOCK_ABI_TUPLE_COUNT}" "${stock_tuple_count}"
     audit_compare "hard.stock-vmlinux-tuples.sha256" \
         "${ANDROID17_STOCK_ABI_TUPLE_SHA256}" "${stock_tuple_sha256}"
+    python3 "${HOST_WORKSPACE_DIR}/tools/stock_module_exports.py" \
+        --manifest "${ANDROID17_STOCK_EXPORTS_FILE}" --abi "${ANDROID17_STOCK_ABI_FILE}" \
+        --symvers "${all_symvers}" || die "stock 模块导出清单校验失败或与 vmlinux 同名冲突"
     verify_android17_stock_rust_binder_replacement "${all_symvers}"
     log_success "小米 17 固定 OTA 模块闭包硬门禁通过 (${actual_count} 个 vmlinux 依赖及完整 tuple)"
 }
@@ -1337,12 +1340,25 @@ audit_full_stg() {
         awk -F '\t' '{ print "  " $2 }' "${full_vmlinux}" >> "${abi_stg_filter}" &&
         "${stg_bin}" --elf "${BUILD_DIR}/vmlinux" \
             --symbols ":${abi_stg_filter}" --output "${abi_stg}" 2> "${AUDIT_DIR}/stg.stderr" &&
-        abi_stg_symbol_count="$(grep -c '^elf_symbol {' "${abi_stg}")" &&
+        # 先核对本次过滤名单；历史摘要相同不能证明新导出没有漏提。
+        abi_stg_symbol_count="$(LC_ALL=C awk -F '\t' '
+            NR == FNR { required[$2]=1; next }
+            /^elf_symbol \{$/ { if (inside) bad=1; inside=1; name=""; next }
+            inside && /^  name: / {
+                if (name != "" || $0 !~ /^  name: "[A-Za-z_][A-Za-z0-9_]*"$/) bad=1
+                name=substr($0, 10, length($0)-10); next
+            }
+            inside && /^}$/ {
+                if (!(name in required)) bad=1; else delete required[name]
+                count++; inside=0
+            }
+            END { if (bad || inside || !count || length(required)) exit 1; print count }
+        ' "${full_vmlinux}" "${abi_stg}")" &&
         abi_stg_sha256="$(sha256sum "${abi_stg}" | awk '{ print $1 }')"; then
         audit_compare "stg.full.count" "${STAGE_ABI_EXPORT_COUNT}" "${abi_stg_symbol_count}"
         audit_compare "stg.full.sha256" "${STAGE_ABI_STG_SHA256}" "${abi_stg_sha256}"
     else
-        audit_warn "stg.full" 'STG 提取失败或未生成有效快照，见审计日志'
+        audit_warn "stg.full" 'STG 提取失败或未完整覆盖本次 vmlinux 导出，未作参考比对'
     fi
 }
 
@@ -1511,6 +1527,7 @@ STAGE_ABI_STG_SHA256="${STAGE_ABI_STG_SHA256:-}"
 STAGE_ABI_ALL_EXPORT_COUNT="${STAGE_ABI_ALL_EXPORT_COUNT:-}"
 STAGE_ABI_ALL_SHA256="${STAGE_ABI_ALL_SHA256:-}"
 ANDROID17_STOCK_ABI_FILE="$(resolve_workspace_path "${ANDROID17_STOCK_ABI_MANIFEST:-abi/xiaomi17-android17-stock-common-abi.tsv}")"
+ANDROID17_STOCK_EXPORTS_FILE="$(dirname -- "${ANDROID17_STOCK_ABI_FILE}")/xiaomi17-android17-stock-module-exports.tsv"
 ANDROID17_STOCK_ABI_COUNT="${ANDROID17_STOCK_ABI_COUNT:-}"
 ANDROID17_STOCK_ABI_SHA256="${ANDROID17_STOCK_ABI_SHA256:-}"
 ANDROID17_STOCK_ABI_TUPLE_COUNT="${ANDROID17_STOCK_ABI_TUPLE_COUNT:-}"
@@ -1949,7 +1966,7 @@ ACTUAL_VERSION_LINE="$(strings "${IMAGE_PATH}" | grep -Fx -- "${EXPECTED_VERSION
 printf '# drift_count=%s\n' "${AUDIT_DRIFT_COUNT}" >> "${AUDIT_REPORT}"
 printf '[AUDIT] 全量参考快照差异 %s 项（仅记录，不阻断打包）\n' "${AUDIT_DRIFT_COUNT}"
 
-log_success "同 OTA 模块闭包已固定：102 个 system_dlkm 模块严格兼容，stock rust_binder.ko 由本次 Image 内置驱动替代并禁止加载"
+log_success "目标 OTA 模块静态门禁通过；stock rust_binder.ko 由内置驱动替代并禁止加载。实际模块加载待真机验收"
 
 mkdir -p "${PRODUCT_DIR}"
 RELEASE_ARTIFACTS=()
