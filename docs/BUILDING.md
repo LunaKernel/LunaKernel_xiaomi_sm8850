@@ -4,7 +4,7 @@
 
 - **本地检查**：在仓库根目录运行 `bash tools/ci/check.sh`，检查差异、脚本语法、单元测试、输入 pin 与工作流。推送到 `main` 或向 `main` 提 PR 时，[轻量检查](../.github/workflows/check.yml)自动运行，不编译内核。
 - **完整构建**：在 Actions 选择 [Build Luna Kernel](../.github/workflows/build.yml) → **Run workflow** → `main`。`build` 在 Linux runner 上从干净提交构建、校验并上传产物，不创建 GitHub Release。任务摘要列出提交、构建身份、各阶段耗时、缓存命中及参考差异。
-- **通知**：`notify` 用仓库 secrets `TG_BOT_TOKEN`、`CHAT_ID` 将同次构建的 AK3 ZIP 和官方 Manager APK 发到 Telegram。若只在通知阶段失败，先核对是否已部分送达；在产物有效期内单独重跑失败的 job，无需重新编译。
+- **通知**：`notify` 用仓库 secrets `TG_BOT_TOKEN`、`CHAT_ID` 将同次构建的 AK3 ZIP 和官方 Manager APK 发到 Telegram。50 MB 是单个 Telegram 附件的发送上限，不限制 Actions 归档。若只在通知阶段失败，可直接下载同次交付件；若是临时网络错误，先核对是否已部分送达，再在产物有效期内单独重跑通知，无需重新编译。
 
 ## 输入与流程
 
@@ -12,6 +12,7 @@
 
 | 阶段 | 输入与输出 |
 | --- | --- |
+| `metadata` | 在准备宿主机、恢复大缓存前，固定构建身份，核对两份仓内 OTA 清单、四分区摘要绑定和必要符号数量；不下载镜像。 |
 | [init](../patches/init.sh) | 校验或下载源码、回移包、工具链、AK3 模板、固定 OTA 的 `system_dlkm.img` 和官方 Manager APK。`INIT_FETCH_JOBS` 只控制准备依赖的并发。 |
 | [patch](../patches/patch.sh) → [patch_external](../patches/patch_external.sh) | 在固定 common 上应用官方回移，再接入已准备的外部组件。 |
 | [build](../patches/build.sh) | 生成配置、编译 4 KiB Image，核对目标模块、关键配置和交付件，归档审计并打包。 |
@@ -34,10 +35,11 @@ python3 tools/extract_xiaomi17_android17_stock_common_kmi.py \
 
 - 调整架构和工具链时，在 `.env` 查 `SM8850_C_ARCH`、`SM8850_RUST_FEATURES` 和工具链 pin；用本次 C/Rust 编译命令及 LLVM 属性核对实际生效值。普通 Rust 与早期启动 C 的对齐要求不同。
 - AutoFDO 使用固定 common 自带的 profile；`KERNEL_AUTOFDO_LLVM_FLAGS`、`KERNEL_EXTTSP_LLVM_FLAGS` 控制权重推断及有 profile 函数的布局，`RUST_CORE_THREADS` 只控制 Rust core 前端。KernelSU preinit 是独立静态用户态程序，不继承内核优化参数。
-- 增量输出在 `work/cache/kernel/`，ccache 在 `work/cache/ccache/`。CI 分别恢复已校验的依赖和编译缓存；排查慢构建时对照各阶段耗时与 ccache 统计，不只看是否恢复缓存。
+- 增量输出在 `work/cache/kernel/`，ccache 在 `work/cache/ccache/`。源码、工具链等依赖按组件校验和保存。后续打包工具下载失败，不影响已验组件在重跑中复用；未完成校验的组件不保存。工具链无论新装还是命中缓存，都核对固定的原始来源凭据及安装树。排查慢构建时对照各阶段耗时与 ccache 统计，不只看是否恢复缓存。
+- Image 内嵌配置与版本检查、目标 OTA 符号/CRC/提供者与同名冲突检查均为硬门禁。STG 只作参考：提取最多 300 秒，CI 另为强制终止留 5 秒、为归档和打包留 180 秒。不足以启动或提取超时记 `WARN`，不据残缺输出判断差异。
 
 ## 交付与身份
 
 从该次 Actions 运行下载 `luna-delivery-<run_id>-<attempt>`：内含**只替换 Image 的 AK3 ZIP、配套官方 Manager APK 和 `delivery.json`**。清单记录提交、构建身份、两个附件的摘要，以及原始 Image 和审计 ZIP 的 SHA-256（`image_sha256`、`audit_sha256`）。从 AK3 ZIP 提取 Image 后，可用该值核对待验收的内核。审计 ZIP 单独下载，两类产物均保留 30 天。runner 对应目录为 `kernel_out/<build_id>/` 和 `work/audit/<build_id>/`。
 
-固定 OTA 的目标闭包不兼容会阻断打包。参考 `DRIFT` 或审计 `WARN` 记录在任务摘要和审计包的 `summary.tsv`，不要求改 pin 或重跑；宿主加速取证只记日志。Manager 缺失时恢复同摘要官方 APK 或重新审查 pin，不以本地编译件替代。构建通过仍为 `awaiting-device`；实机状态见[验证记录](VALIDATION.md)，完整边界见[项目约束](PROJECT_RULES.md)。
+固定 OTA 的目标闭包不兼容会阻断打包。参考 `DRIFT` 或审计 `WARN` 记录在任务摘要和审计包的 `summary.tsv`，不要求改 pin 或重跑；宿主加速取证只记日志。Manager 缓存缺失、上游临时工件已不可用时，可在手动派发的 `manager_delivery_artifact_id` 填**本仓未过期的历史 `luna-delivery-…` 工件 ID**（不是 run ID）。只有缓存未命中才下载这个确切工件，只取 APK，按当前固定摘要、签名、接口重新验证；不采信历史包自述身份，不查找 latest。若没有可用副本，仍须重新审查来源，不以本地编译件替代。构建通过仍为 `awaiting-device`；实机状态见[验证记录](VALIDATION.md)，完整边界见[项目约束](PROJECT_RULES.md)。
