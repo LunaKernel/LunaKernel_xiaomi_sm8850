@@ -22,29 +22,16 @@ Signed-off-by: zhangbo56 <zhangbo56@xiaomi.com>
 Backport: retain only the matching Xiaomi symbol-list additions; regenerate ABI reference metadata from the target build.
 ---
 diff --git a/gki/aarch64/symbols/xiaomi b/gki/aarch64/symbols/xiaomi
-index 83a82cf9436774f278a9ab22cca09ef016c49670..498e754961b85dfc082703185f5c074c8f2a4f01 100644
 --- a/gki/aarch64/symbols/xiaomi
 +++ b/gki/aarch64/symbols/xiaomi
-@@ -560,12 +560,22 @@ __traceiter_android_vh_remove_mapping
- __traceiter_android_vh_remove_mapping_failed
- __traceiter_android_vh_filemap_get_folio_end
- __traceiter_android_vh_unlock_mmap_bypass
-+__traceiter_android_vh_arm64_user_fault_lock_vma
-+__traceiter_android_vh_arm64_do_page_fault_retry_vma_lock
-+__traceiter_android_vh_can_reclaim_anon_pages
+@@ -685,6 +685,10 @@
+ # legacy lru reclaim hooks
+ __traceiter_android_vh_can_reclaim_anon_pages
+ __tracepoint_android_vh_can_reclaim_anon_pages
 +__traceiter_android_vh_reclaim_target_lruvec_exit
-+__traceiter_android_vh_scan_page_skip_current_prio
- __traceiter_android_vh_do_new_mount_fc
- __traceiter_android_vh_put_super
- __tracepoint_android_vh_remove_mapping
- __tracepoint_android_vh_remove_mapping_failed
- __tracepoint_android_vh_filemap_get_folio_end
- __tracepoint_android_vh_unlock_mmap_bypass
-+__tracepoint_android_vh_arm64_user_fault_lock_vma
-+__tracepoint_android_vh_arm64_do_page_fault_retry_vma_lock
-+__tracepoint_android_vh_can_reclaim_anon_pages
 +__tracepoint_android_vh_reclaim_target_lruvec_exit
++__traceiter_android_vh_scan_page_skip_current_prio
 +__tracepoint_android_vh_scan_page_skip_current_prio
- __tracepoint_android_vh_do_new_mount_fc
- __tracepoint_android_vh_put_super
- LZ4_compress_default
+ __traceiter_android_vh_customize_may_deactivate
+ __tracepoint_android_vh_customize_may_deactivate
+ __traceiter_android_vh_customize_lruvec_may_deactivate

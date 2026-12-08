@@ -6,7 +6,7 @@ Source: https://kernel.googlesource.com/pub/scm/linux/kernel/git/kbuild/linux/+/
 diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
 --- a/scripts/kallsyms.c
 +++ b/scripts/kallsyms.c
-@@ -66,10 +66,48 @@
+@@ -66,10 +66,49 @@
  
 -static int token_profit[0x10000];
 +/* A dynamic array of symbols, encoded by symbol index. */
@@ -20,10 +20,6 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
 +
 +static int token_profit[NR_TOKENS];
 +static struct sym_arr token_syms[NR_TOKENS];
- 
- /* the table that holds the result of the compression */
- static unsigned char best_table[256][2];
- static unsigned char best_table_len[256];
  
 +static unsigned int sym_arr_last(const struct sym_arr *arr)
 +{
@@ -53,10 +49,15 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
 +	arr->cnt = 0;
 +	arr->cap = 0;
 +}
++
+ /* the table that holds the result of the compression */
+ static unsigned char best_table[256][2];
+ static unsigned char best_table_len[256];
+ 
  
  static void usage(void)
  {
-@@ -497,6 +535,15 @@
+@@ -497,6 +536,15 @@
  	printf("\n");
  }
  
@@ -72,7 +73,7 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
  
  /* table lookup compression functions */
  
-@@ -506,7 +553,7 @@
+@@ -506,7 +554,7 @@
  	int i;
  
  	for (i = 0; i < len - 1; i++)
@@ -81,7 +82,7 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
  }
  
  /* decrease the count for all the possible tokens in a symbol */
-@@ -515,16 +562,76 @@
+@@ -515,16 +563,76 @@
  	int i;
  
  	for (i = 0; i < len - 1; i++)
@@ -160,7 +161,7 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
  }
  
  static unsigned char *find_token(unsigned char *str, int len,
-@@ -541,27 +648,31 @@
+@@ -541,27 +649,31 @@
  
  /* replace a given token in all the valid symbols. Use the sampled symbols
   * to update the counts */
@@ -199,7 +200,7 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
  			p2++;
  			size -= (p2 - p1);
  			memmove(p2, p2 + 1, size);
-@@ -575,11 +686,15 @@
+@@ -575,11 +687,15 @@
  
  		} while (p2);
  
@@ -217,7 +218,7 @@ diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
  }
  
  /* search the token with the maximum profit */
-@@ -590,7 +705,7 @@
+@@ -590,7 +706,7 @@
  	bestprofit=-10000;
  	best = 0;
  

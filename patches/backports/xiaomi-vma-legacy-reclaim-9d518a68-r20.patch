@@ -1,0 +1,84 @@
+Upstream: 9d518a6871eee1e685a1a575767310ea000cfaec
+Backport: account for the r20 orig_may_deactivate declaration.
+
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index f6e5627b342..ca66f469733 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -788,6 +788,8 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_start);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_skip_cma);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_reclaim_target_lruvec_exit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scan_page_skip_current_prio);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_delay_schedule);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_fork);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_exit);
+diff --git a/include/trace/hooks/vmscan.h b/include/trace/hooks/vmscan.h
+index 7ccfdcb5e9f..f937d25f60c 100644
+--- a/include/trace/hooks/vmscan.h
++++ b/include/trace/hooks/vmscan.h
+@@ -200,6 +200,17 @@ DECLARE_HOOK(android_vh_skip_cma,
+ DECLARE_HOOK(android_vh_can_reclaim_anon_pages,
+ 	TP_PROTO(struct mem_cgroup *memcg, int nid, gfp_t gfp_mask, bool *skip),
+ 	TP_ARGS(memcg, nid, gfp_mask, skip));
++
++DECLARE_HOOK(android_vh_reclaim_target_lruvec_exit,
++	TP_PROTO(bool cgroup_reclaim, unsigned long sc_nr_reclaimed,
++		 unsigned long nr_reclaimed, unsigned long nr_to_reclaim,
++		 bool *exit),
++	TP_ARGS(cgroup_reclaim, sc_nr_reclaimed, nr_reclaimed, nr_to_reclaim, exit));
++DECLARE_HOOK(android_vh_scan_page_skip_current_prio,
++	TP_PROTO(bool cgroup_reclaim, int priority, struct lruvec *lruvec,
++		 int reclaim_idx, bool *skip),
++	TP_ARGS(cgroup_reclaim, priority, lruvec, reclaim_idx, skip));
++
+ #endif /* _TRACE_HOOK_VMSCAN_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -5989,7 +5989,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+ 	struct blk_plug plug;
+ 	bool bypass = false;
+ 	bool shrink_bypass = false;
+ 	unsigned int orig_may_deactivate = sc->may_deactivate;
++	bool reclaim_target_exit = false;
+ 
+ 	if (lru_gen_enabled() && !root_reclaim(sc)) {
+ 		lru_gen_shrink_lruvec(lruvec, sc);
+@@ -6035,6 +6036,12 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+ 
+ 		cond_resched();
+ 
++		trace_android_vh_reclaim_target_lruvec_exit(cgroup_reclaim(sc),
++					sc->nr_reclaimed, nr_reclaimed,
++					sc->nr_to_reclaim, &reclaim_target_exit);
++		if (reclaim_target_exit)
++			break;
++
+ 		if (nr_reclaimed < nr_to_reclaim || proportional_reclaim)
+ 			continue;
+ 
+@@ -6211,6 +6218,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ 		unsigned long scanned;
+ 		bool bypass = false;
+ 		bool skip = false;
++		bool skip_current_prio = false;
+ 
+ 		/*
+ 		 * This loop can become CPU-bound when target memcgs
+@@ -6249,7 +6257,11 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ 		reclaimed = sc->nr_reclaimed;
+ 		scanned = sc->nr_scanned;
+ 
+-		shrink_lruvec(lruvec, sc);
++		trace_android_vh_scan_page_skip_current_prio(cgroup_reclaim(sc),
++				sc->priority, lruvec, sc->reclaim_idx,
++				&skip_current_prio);
++		if (!skip_current_prio)
++			shrink_lruvec(lruvec, sc);
+ 
+ 		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+ 			    sc->priority);

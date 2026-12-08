@@ -19,7 +19,7 @@ Luna Kernel 面向小米 17（`pudding`）HyperOS 4 / Android 17，以小米 SM8
 | 职责 | 项目内路径 | 上游 | 分支 | 固定提交 |
 | --- | --- | --- | --- | --- |
 | 小米 SoC/vendor 公开基线与完整性元数据 | `sources/xiaomi_sm8850_soc/` | `https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git` | `popsicle-w-oss` | `45705be1220b4cfa8100516ad86711656c0b634e` |
-| 实际 GKI Image 源码 | `sources/aosp_common_6.12.92_kmi6_2026-09/` | `https://android.googlesource.com/kernel/common` | `android16-6.12-2026-09_r18` 发布标签 | `ea16424de1900583be7e32ab3a897f231116196a` |
+| 实际 GKI Image 源码 | `sources/aosp_common_6.12.92_kmi6_2026-09/` | `https://android.googlesource.com/kernel/common` | `android16-6.12-2026-09_r20` 发布标签 | `398d4aa202428c434fa9b5e5b81a36b94f04c6b6` |
 
 Image MUST 从 AOSP common 构建。小米仓库 `android/ACK_SHA` 中的 r8 / `f1bdb13583da85a47fcf1632a78ef52d6e6da651` 仅用于完整性检查；不得复制目录伪造单仓源码树。
 
@@ -42,7 +42,7 @@ Image MUST 从 AOSP common 构建。小米仓库 `android/ACK_SHA` 中的 r8 / `
 
 Kbuild 特例仅授权 `kbuild-next-speedups` 固定快照的 kallsyms token 索引与参数探测缓存链，由独立清单 670、680 固定，来源对象由依赖仓库审计。须证明生成结果、参数顺序等价，保留 6.12 原生 Kconfig 语法、工具链门禁与早期启动严格对齐。
 
-九月 selected 集合有序且不可拆分（19 个逻辑项、23 个应用提交）；总回移 69 个逻辑项，含 39 个独立项和宿主构建回移。来源、吸收/保留理由和质量证据以 `patches/backports/` 固定 TSV 为准。已吸收层、无用上下文适配和无目标代码收益项不得重复保留，未编译路径不得计作有效功能。
+九月 selected 集合有序且不可拆分（19 个逻辑项、23 个应用提交）；总回移 68 个逻辑项，含 38 个独立项和宿主构建回移。来源、吸收/保留理由和质量证据以 `patches/backports/` 固定 TSV 为准。已吸收层、无用上下文适配和无目标代码收益项不得重复保留，未编译路径不得计作有效功能。
 
 新增独立回移置于 `patches/backports/kmi6-2026-09-independent/`：每份清单一个逻辑项，不可拆的官方前置/补修链同清单，独立 SHA-256 pin。用临时 Git index 证明从固定基础差异单项应用、撤销及固定顺序完整重放；授权不含清单外提交。逐项说明配置、UAPI、syscall、ABI/KMI 影响，不得破坏目标闭包、关键启动配置或用户态语义。
 
