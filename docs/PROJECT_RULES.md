@@ -1,146 +1,68 @@
 # Luna Kernel 协作约束
 
-本仓库最高优先级项目约束，适用于人工修改、自动化代理、构建与评审。`MUST` 表示必须，`MUST NOT` 表示禁止。本文中的代码路径均相对于仓库根目录，命令均在仓库根目录执行。
-
-用户已明确授权：本项目根目录 `.env` 在后续项目维护中可按需读取，无需逐次询问。此授权仅覆盖该文件，不扩展到其他 `.env*`、凭据或受限文件，也不授权向外部发送敏感内容。
+本文适用于仓库内的修改、构建和评审。版本、提交、构建参数与参考摘要以根目录 [`.env`](../.env) 为准；用户授权维护时读取该文件，不涵盖其他 `.env*`、凭据或敏感信息外发。
 
 ## 1. 项目与基线
 
-Luna Kernel 面向小米 17（`pudding`）HyperOS 4 / Android 17，以小米 SM8850 `popsicle` 为 SoC/vendor 基线，从官方 AOSP `android16-6.12` KMI generation 6 common 构建 4 KiB `Image`。固定 OTA 为 `OS4.0.6.0.XPCCNXM`，metadata `post-build` 为 `Xiaomi/pudding/pudding:17/CP2A.260605.016/17OS4.0.261026.212859010.QCPECN.S:user/release-keys`。`android16` 是 GKI/KMI 名称；system_dlkm fingerprint 的 Android 16 与 `OS4.0.6.0.XPCCN` 原始字段必须保留，不得据此否定 OTA 的 Android 17 身份。
+目标是小米 17（`pudding`）HyperOS 4 / Android 17，固定 OTA 为 `OS4.0.6.0.XPCCNXM`。三种来源各有用途：
 
-内核发布字符串必须由干净的项目提交派生：
+| 来源 | 用途 |
+| --- | --- |
+| 小米 `popsicle-w-oss` | SM8850 SoC/vendor 公开基线；`android/ACK_SHA` 仅供完整性核对。 |
+| AOSP `kernel/common` | 实际编译 `Image` 的源码：`android16-6.12`、KMI generation 6、arm64、4 KiB。与小米仓独立检出、校验。 |
+| 零售 OTA | 确定目标模块及其期望接口。保留分区 fingerprint 原始字段；GKI 名称和 `system_dlkm` 中的 Android 16 不改变整包的 Android 17 身份。 |
 
-```text
-6.12.92-android16-luna-g<项目提交前8位>-4k
-```
-
-两个基线仓库 MUST 独立存在、独立校验，禁止互相覆盖：
-
-| 职责 | 项目内路径 | 上游 | 分支 | 固定提交 |
-| --- | --- | --- | --- | --- |
-| 小米 SoC/vendor 公开基线与完整性元数据 | `sources/xiaomi_sm8850_soc/` | `https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git` | `popsicle-w-oss` | `45705be1220b4cfa8100516ad86711656c0b634e` |
-| 实际 GKI Image 源码 | `sources/aosp_common_6.12.92_kmi6_2026-09/` | `https://android.googlesource.com/kernel/common` | `android16-6.12-2026-09_r20` 发布标签 | `398d4aa202428c434fa9b5e5b81a36b94f04c6b6` |
-
-Image MUST 从 AOSP common 构建。小米仓库 `android/ACK_SHA` 中的 r8 / `f1bdb13583da85a47fcf1632a78ef52d6e6da651` 仅用于完整性检查；不得复制目录伪造单仓源码树。
+内核 release 使用 `<Linux 版本>-android16-luna-g<干净项目提交前8位>-4k`。
 
 ## 2. 来源与改动边界
 
-取证优先级为：固定的小米与 AOSP 上游、官方 AOSP/Linux 历史与 KMI 清单、已验证产物和真机日志。不得从无关整树内核复制实现，不得保留无关作者或项目品牌。实际集成的独立组件必须保留准确来源、固定提交及许可证信息。
+内核修复取自可追溯的 AOSP/Linux 官方历史。先核对上游意图、目标设备调用路径和已有实现；已吸收或无目标作用的改动不再回移。不能从无关内核整树复制代码。第三方组件保留来源、提交及许可证。
 
-按上游设计意图和完整调用链审查项目改动，保留上游功能目标。外部组件优先原样集成，项目产品策略独立保留，接入冲突只做最小适配，不在 Luna 修补组件内部问题。
-
-组件版本和全部来源、摘要以 `.env` 为唯一 pin 来源；集成边界如下：
-
-- KernelSU：built-in，与 SUSFS 官方兼容补丁配套集成；preinit runner 按独立 arm64 静态用户态程序构建并嵌入 Image。
-- SUSFS：common 与 KernelSU 兼容补丁取自同一官方提交，仅交付内核能力。保留原生 inotify fdinfo；`OPEN_REDIRECT` 暂不启用，日志默认关闭。
-- Baseband Guard：按 KernelSU 凭据保护基带块设备，覆盖块设备及 raw SCSI、UFS BSG、io_uring 和共享可写映射路径；保留官方活动槽匹配、boot/recovery 白名单及限速拒绝日志。
-- 内核保留 IPSet 支持；其用户态模块独立构建和交付。
-
-内核直接修复仅授权 `patches/patch.sh` 可精确证明的 AOSP/Linux 官方修复。新增候选 MUST 机制清晰、关联小米 17 实际路径、来自稳定官方历史、无回退或明显回归证据，并通过第 3、5 节门禁与差异审计；拒绝收益极小、路径无关、来源不清或证据不足的改动。缺少实机性能数据本身不构成否决，但不得把猜测视为优化。已被基线吸收的修复不得重复回移。
-
-小米 vendor hooks 仅回移既有清单选定的官方提交及配套 ABI，保持原生接口和控制语义，策略由 vendor 模块提供。来源与验证结果见 `patches/backports/`。
-
-Kbuild 特例仅授权 `kbuild-next-speedups` 固定快照的 kallsyms token 索引与参数探测缓存链，由独立清单 670、680 固定，来源对象由依赖仓库审计。须证明生成结果、参数顺序等价，保留 6.12 原生 Kconfig 语法、工具链门禁与早期启动严格对齐。
-
-九月 selected 集合有序且不可拆分（19 个逻辑项、23 个应用提交）；总回移 68 个逻辑项，含 38 个独立项和宿主构建回移。来源、吸收/保留理由和质量证据以 `patches/backports/` 固定 TSV 为准。已吸收层、无用上下文适配和无目标代码收益项不得重复保留，未编译路径不得计作有效功能。
-
-新增独立回移置于 `patches/backports/kmi6-2026-09-independent/`：每份清单一个逻辑项，不可拆的官方前置/补修链同清单，独立 SHA-256 pin。用临时 Git index 证明从固定基础差异单项应用、撤销及固定顺序完整重放；授权不含清单外提交。逐项说明配置、UAPI、syscall、ABI/KMI 影响，不得破坏目标闭包、关键启动配置或用户态语义。
-
-`patches/kmi/tegra-mc-opaque-pointer-kmi-r21.patch` 仅用 `ANDROID_KABI_TYPE_STRING` 固定 OTA 消费的两个 tegra_mc 不透明指针接口版本字符串；不得改变机器 ABI、运行时代码或布局。补丁 SHA-256、patch-id 及源码差异 MUST 固定校验。
+- **回移**：以 [`patches/backports/`](../patches/backports/) 清单限定来源和顺序。selected 集合不可拆；independent 每份清单一个逻辑项（含不可拆的前置和补修），独立固定 SHA-256。用临时 Git index 验证单项应用、撤销和全量有序重放；说明配置、UAPI、syscall、ABI/KMI 影响。小米 vendor hooks 仅引入选定的官方接口及配套 ABI，策略由 vendor 模块提供。
+- **限定适配**：Kbuild 特例限 670/680 的 kallsyms 索引和参数探测缓存，验证结果及参数顺序等价，保留原生 Kconfig 语法。tegra_mc 补丁仅用 `ANDROID_KABI_TYPE_STRING` 固定两个不透明指针的版本字符串；固定 SHA-256、patch-id 和差异，不改布局、机器 ABI 或运行时代码。
+- **KernelSU / SUSFS**：内置 KernelSU，嵌入独立构建的 arm64 静态 preinit runner。SUSFS 的 common、KernelSU 补丁来自同一官方提交；只交付内核能力，保留原生 inotify fdinfo，关闭 `OPEN_REDIRECT`，日志默认关闭。外部组件先原样接入，只做必要的集成适配，不代修组件内部问题。
+- **BBG / IPSet**：BBG 按 KernelSU 凭据保护块设备及 raw SCSI、UFS BSG、io_uring、共享可写映射入口，保留官方槽位匹配、boot/recovery 白名单和限速日志。主仓保留 IPSet 内核支持，用户态模块由 [extra-modules](https://github.com/LunaKernel/extra-modules) 独立交付。
 
 ## 3. 小米 17 可启动兼容性硬门禁
 
-启动门禁 MUST 只包含有明确机制或目标 OTA 证据、确实影响基本启动与内核核心功能的最小必要检查。新增启动门禁 MUST 说明其对应的启动链路、核心功能或目标模块加载失败机制；性能优化开关、可选组件、日志策略、普通命令行参数和完整配置快照不得因配置偏好被加入启动门禁。项目功能、编译身份、来源完整性及全量快照审计 MUST 独立检查、独立报告，不得冒充启动必需条件；既有模块闭包、安全能力与发布审计要求仍按各自职责执行。
+**判定依据是目标 OTA 能否启动、模块能否加载，不是整张符号表是否与上次相同。** 覆盖同一 OTA 的 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm`，含按硬件或服务条件加载的模块，不限于一次启动的 `lsmod`。
 
-ABI/KMI 硬门禁仅针对固定小米 17 同一 OTA 模块闭包实际消费的接口及相关类型兼容性。CI 交付前 MUST 完成以下构建检查：
+| 检查对象 | 判定 |
+| --- | --- |
+| 目标模块及其依赖 | 所需符号缺失、CRC 与 stock 期望不符，或 provider、导出类型、namespace、相关类型、依赖顺序、vermagic、CFI/BTF 不兼容：阻断。新增模块须与 Image 同次构建并单独验证。 |
+| 启动和核心功能 | 保持架构、页大小、KMI 代际、模块版本机制，以及存储、显示、Binder、SELinux/LSM、seccomp、BPF 和设备安全路径所需的配置与语义。新增启动检查须指出具体失败机制。 |
+| 全量参考快照 | 导出、QCOM/Xiaomi 名单、STG、完整配置、`modules.order` 对照参考并归档。仅有 `DRIFT`（如新增未被目标模块消费的符号）不阻断打包或交付，不自动更新基准，不要求改 pin 或重跑 CI。 |
 
-- 覆盖固定 OTA 的 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm` 中全部实际使用及可能按硬件、服务或运行时路径加载的内核模块，不限于单次启动已加载子集。
-- 对上述目标模块闭包中的每个依赖，验证符号存在、CRC、provider、导出类型、namespace、依赖顺序、vermagic 和相关 ABI 类型兼容；不得出现 unknown symbol、CRC disagreement、namespace 拒绝、vermagic/CFI/BTF 不兼容或伪造 provider。
-- 保持 arm64、4 KiB、对应 GKI/KMI generation、模块版本机制以及启动、存储、显示、Binder、SELinux/LSM、seccomp、BPF 和设备安全路径所需的关键配置与语义。
-- 项目新增的 built-in 能力或 `.ko` 不得破坏 stock 闭包；新增 `.ko` 必须随对应 `Image` 同次构建，并独立验证依赖与接口兼容性。实际加载与功能由用户在交付后按第 6 节验证。
-
-目标闭包符号删除、CRC/provider/namespace/相关类型不兼容或关键启动配置破坏均为绝对拒绝项，安全性或性能收益不能豁免。禁止删除验证对象、伪造导出、硬编码跳过、扩大例外或以空模块掩盖失败；唯一固定 `rust_binder.ko` 的内置替代策略见第 5 节。
-
-全量导出、QCOM/Xiaomi 符号名单、STG、完整配置和模块顺序均为参考快照，不是目标 OTA 的模块需求清单。构建 MUST 对照 `.env` 中的参考值，在审计归档中保留结构化结果和完整快照。没有导出和目标消费者的两个 C Binder tracepoint 的参考 CRC 记为 `-`，不得伪造导出。
-
-参考 `DRIFT` 只表示与历史快照不同。例如 QCOM 名单新增既有导出，只要目标模块所需符号、CRC 和加载条件仍兼容，这项差异就不阻断打包或交付，无须为此改 pin 或重跑 CI。构建 MUST NOT 自动将本次结果写成新基准。参考漂移不得掩盖闭包、关键配置或其他硬检查失败，也不替代对 UAPI、syscall 和用户态语义的审查。
+不能删验证对象、伪造 provider 或扩大例外来放行。没有导出、也没有目标消费者的两个 C Binder tracepoint 记 `-`。项目功能、来源、构建策略与交付完整性独立检查，不冒充启动条件。
 
 ## 4. 脚本职责
 
-完整编译 MUST 通过 GitHub Actions 的 `build.yml` 从 main 手动触发。Linux runner 内由 `tools/ci/run_build.sh` 依次调度 `patches/init.sh`、`patches/patch.sh`、`patches/patch_external.sh` 与 `patches/build.sh`。本地开发仅执行轻量检查。
+主仓消费固定输入；[ci-dependencies](https://github.com/LunaKernel/ci-dependencies) 按主仓固定提交制作依赖，记录来源、许可证、manifest 和内容摘要。`init.sh` 校验源码、归档、输入绑定和安装树；`patch.sh` 应用官方回移并核对 patch-id、允许路径及幂等性；`patch_external.sh` 接入外部组件；`build.sh` 编译、检查、打包。源码树须干净，或能由补丁脚本反向应用精确证明。完整编译仅从 `main` 手动运行 [构建 CI](BUILDING.md#github-actions)。
 
-- `.env`：唯一受版本控制的 pin、构建身份和验证快照来源。
-- `patches/init.sh`：准备并校验固定源码、依赖包、AK3 模板、OTA 镜像、stock 工具与官方 CI Manager APK。
-- `patches/patch.sh`：应用项目维护的官方内核及宿主构建回移，校验内容包、patch-id、路径、幂等、单项应用/撤销和有序重放。
-- `patches/patch_external.sh`：接入已准备的外部组件。
-- `patches/build.sh`：生成配置、编译，执行第 3、5 节硬检查并保留快照审计；硬检查通过后打包。
-- `tools/ci/`：宿主准备、标准流程调度与交付通知。`check.yml` 在 main 的 push/PR 执行轻量检查；`build.yml` 手动执行完整构建，分为 build、notify 两个 job。
-- `work/cache/downloads/ota/os4.0.6.0/system_dlkm.img`：CI 构建使用的固定模块闭包输入，由 init 从依赖仓固定 Release 下载，大小和摘要由 `.env` 校验。其他分区镜像与设备证据放在 `evidence/`。
+| 位置 | 用途与保留规则 |
+| --- | --- |
+| `kernel_out/` | 只放 Image、AK3 ZIP、官方 Manager APK。每套用提交和上海时间命名，同名不覆盖。保留最新三套，第四套经用户验收后才清最旧一套；构建开始或失败时不删旧产物。 |
+| `work/` | 工具、缓存和中间文件；`audit/`、`components/` 只按构建命名轮换，各保留最近三份（含失败审计）。 |
+| `evidence/` | 用户维护的 OTA 和真机证据，不自动清理。 |
 
-`INIT_FETCH_JOBS` 控制初始化并发，CI 使用 2；独立任务共用槽位，完成后立即补位。
-
-主仓库仅消费 fixed 依赖。五项包 pin（`BACKPORT_BUNDLE_MANIFEST_SHA256`、`BACKPORT_BUNDLE_SHA256`、`BACKPORT_BUNDLE_URL`、`CI_TOOLCHAIN_BUNDLE_SHA256`、`CI_TOOLCHAIN_BUNDLE_URL`）必须完整有效。归档、manifest、实际内容和工具链安装树分别按固定摘要验证。现有 v1 包绑定的来源输入字段保持兼容。AK3 模板归档和原样 OTA 镜像独立发布于 [build-inputs-v1-d082477](https://github.com/LunaKernel/ci-dependencies/releases/tag/build-inputs-v1-d082477)，由 `.env` 固定 URL、SHA-256、模板树摘要和镜像大小。
-
-CI 缓存 ccache、小型固定下载、Manager APK、干净 common、回移内容目录和工具链安装树；key 绑定内容身份与格式。依赖在 init 校验成功后、patch 前保存；common 必须无已跟踪差异、未跟踪或忽略文件，ccache 使用 `compiler_check=content`。目录与完整流程见 [构建说明](BUILDING.md)。
-
-依赖制作、官方来源审计与候选调查维护于 [LunaKernel/ci-dependencies](https://github.com/LunaKernel/ci-dependencies)。制作以固定主项目提交提供 pins、清单和适配补丁，验证官方 Git 来源与提交关系，记录制作提交、来源、许可证和内容摘要，输出版本化归档。主仓库保留本次源码、补丁应用、工具身份与目标 OTA 构建检查。
-
-IPSet 用户态命令与 KernelSU 模块由 [LunaKernel/extra-modules](https://github.com/LunaKernel/extra-modules) 固定来源、独立编译打包；不作为内核 CI 输入或交付文件。
-
-维护遵循 KISS：按制作、消费、构建职责放置代码；删除失去用途的分支和重复校验。文档记录操作、约束和已验证事实，避免重复告诫与防御性表述。
-
-固定源码仓库必须保持干净，或其差异能被补丁脚本用允许路径和 reverse-apply 精确证明。`sources/`、`work/`、`evidence/`、`kernel_out/`、日志、转储和测试包不得提交。不得在输出目录手工修改 `.config`、`Module.symvers` 或包内容绕过守卫。
-
-`kernel_out/` 只存 Image、内核刷机 ZIP 与配套官方 CI Manager APK，每次构建使用 `luna-xiaomi17-g<项目提交前8位>-YYYYMMDD-HHMM/`，上海时区，同名拒绝覆盖。工具、缓存、审计、其余配套组件与暂存分别置于 `work/` 子目录；`evidence/` 是用户手动维护的外部证据，MUST NOT 自动清理。内核产物保留最新三套，第四套经用户确认验收后才清理最旧一套；构建开始或失败时 MUST NOT 删除旧内核产物。
-
-构建审计（含日志、失败快照）与历史配套组件各保留最新三份，由 `.env` 的 `WORK_HISTORY_KEEP=3` 固定；CI 生成流程退出后按构建时间轮换。清理仅作用于 `work/audit/`、`work/components/` 下匹配构建命名的普通目录。回移调查记录由依赖仓库管理。发布必须具备完整产物与审计清单。
-
-除用户明确要求或构建、来源及验收门禁必需的记录外，MUST NOT 新增说明性报告文件；工作结果直接在对话中说明。项目已有 Git 历史，MUST NOT 为已受 Git 管理的旧状态另留无用备份。目录规范文件须在整理完成、用户确认规范内容后才创建并引用。
+以上目录及 `sources/`、日志、转储、测试包不提交。不手改输出绕过检查；除来源、构建、验收所需或用户要求外，不另存报告或 Git 历史备份。新增目录规范先由用户确认。
 
 ## 5. 构建与发布门槛
 
-- `bash tools/ci/check.sh` 统一执行 Shell/Python 语法检查、单元测试、构建输入检查和 actionlint；`metadata` 与轻量检查对 AK3 模板、OTA 镜像仅核对 pin 格式，实际输入在 init 准备后验证。该轻量检查可在本地开发时执行，完整编译与发布门禁由 CI 执行。
-- common 版本必须为 `.env` 固定的 6.12.92，QCOM/Xiaomi symbol list 必须存在。
-- 完整配置与 `modules.order` 的数量和摘要仅作参考，具体配置及模块加载条件按各项硬检查验证。保留 stock Rust Binder 黑名单和工具探测缓存项，后者 MUST NOT 成为启动门禁。完整构建与实机状态按第 3、6 节独立记录。
-- 4 KiB、SMP、PREEMPT、模块、MODVERSIONS、BASIC/EXTENDED_MODVERSIONS、GENDWARFKSYMS、Android vendor hooks、IKCONFIG、CFI、Rust、BPF JIT、module BTF、MODULE_ALLOW_BTF_MISMATCH、FUSE BPF 必须启用。写回节流与原厂默认一致：保留 `BLK_WBT=y`，使用 `BLK_WBT_MQ=n`。
-- 按用户本轮确认，仅构建和交付 4 KiB 版本；16 KiB 暂不交付。16/64 KiB、`LOCALVERSION_AUTO`、`TRIM_UNUSED_KSYMS`、强制模块签名、Full/Thin LTO 必须关闭；使用 `LTO_NONE`。
-- 按本轮授权，Rust Binder 必须内置并作为唯一实际 Binder 实现：`ANDROID_BINDER_IPC_RUST=y`、`ANDROID_BINDER_IPC=n`，不启用 C 实现专用的 `ANDROID_BINDERFS`；Binderfs 由 Rust 驱动自带实现提供。不得同时内置 C/Rust 两套同名 tracepoint。保留独立 vendor hooks，固定 OTA 的其余模块继续严格闭包检查。配置使用 `CMDLINE_EXTEND=y`，保留 common 原始参数并追加 `module_blacklist=rust_binder`，仅阻止 stock 同名 `.ko` 的符号解析，不影响内置驱动。模块屏蔽策略独立于最小启动门禁；Rust Binder 本身提供核心 IPC，必须纳入启动配置检查。
-- `BPF_UNPRIV_DEFAULT_OFF=y`；DMA-BUF system/CMA heaps、GUNYAH_QCOM_PLATFORM、ARM_SMMU、ARM_SMMU_V3、ARM_SMMU_V3_PKVM 与 QCOM_IOMMU 必须保持关闭。ARM_PKVM_GUEST、VFIO_PKVM_IOMMU 与 PKVM_PVIOMMU 必须启用。
-- seccomp 内核能力必须启用。KernelSU Manager 或获准 root 进程因官方 `disable_seccomp()` 显示 `Seccomp: 0` 属于预期；普通 Android 应用应为 `2`。
-- 保留 AOSP r21 原生 Unicode/casefold 语义，F2FS 使用默认 `LOOKUP_PERF`。
-- LSM 展开后的 `MAX_LSM_COUNT` 必须与实际启用的 LSM 数量精确一致；当前参考值为 6，BBG 占 1 槽，KernelSU 不得额外注册 LSM。
-- Clang r596125（22.0.2）、Rust 1.97.0-dev（LLVM 22.1.6）与 build-tools 来自固定 AOSP Git subtree。依赖仓库制作时验证上游 Git tree、检出内容及 bindgen/bc 的 Git blob 与 SHA-256；主仓库验证归档、来源记录、安装树和实际工具身份。Clang/Rust 的 LLVM 主版本必须一致，启用 `RUST_INLINE_HELPERS`；Rust 独立安装。
-- AutoFDO MUST 使用固定 common 自带的 `gki/aarch64/afdo/kernel.afdo`，路径和 SHA-256 由 `.env` 固定；构建前校验 Git blob 身份及固定 LLVM 的读取能力，实际 C/Rust 命令 MUST 包含对应 sample-use 参数。缺失或不匹配必须失败，不得静默退回普通编译；保持 `LTO_NONE`。当前编译策略见 [构建说明](BUILDING.md)，回移来源与审查见 `patches/backports/`。
-- ExtTSP MUST 显式禁止作用于无 profile 的函数。AutoFDO 的 Profi 固定使用 `-sample-profile-even-flow-distribution=false`，以官方单路径增广规避当前组合中均匀分流 DAG 搜索的异常耗时；LLVM 22 与 LLVM 23 均已复现该路径，保留 sample-use、Profi 最小费用流与 MIR profile loader。该策略可能改变推断权重和代码布局，不得声称性能等价。C/Rust 后端参数最终值独立审计。Rust 仅 core 使用 `.env` 固定的四线程前端，保留 GNU Make jobserver 和全部内核 crate 的 `codegen-units=1`；这些构建策略 MUST NOT 纳入启动门禁。
-- Rust 普通内核代码允许非对齐访问，使用 softfloat 且特性列表以 `-strict-align,-neon` 结束，MUST 校验实际 LLVM 属性；早期启动 C 保持原生严格对齐规则。内核构建使用项目 ccache，容量由 `.env` 固定。
-- stock 清单覆盖 `OS4.0.6.0.XPCCNXM` 同包四分区全部模块，4090 项实际 vmlinux 依赖及五列 tuple 的摘要以 `.env` 为准。system_dlkm 的 103 个模块中，102 个必须严格闭包；唯一 stock `rust_binder.ko` 保留固定镜像身份、240 项原始需求及无导出、无模块依赖、无反向依赖证明，其本次比较完整记录，不得宣称该 `.ko` 可加载。放行另须证明 `modules.builtin` 包含 Rust Binder、`modules.order` 不含它、`System.map` 含 Rust 初始化函数/initcall 且无 C 初始化函数，实际配置在符号解析前屏蔽 stock 同名模块。其余模块不得套用此替代；项目新增模块独立执行第 3 节门禁。
-- 输入固定为 `work/cache/downloads/ota/os4.0.6.0/system_dlkm.img`，由 `patches/init.sh` 下载准备，大小与 SHA-256 由 `.env` 固定。`patches/build.sh` 必须校验整镜像身份、AVB hashtree、EROFS 及 stock 清单绑定，缺失或不匹配时在打包前失败。重建清单必须校验同 OTA 四镜像及 `unpack_bootimg`、`bsdtar`、kmod、EROFS 工具；不得混用不同 OTA 的分区证据。
+[构建说明](BUILDING.md) 给出运行入口，具体断言在 [`patches/build.sh`](../patches/build.sh)。以下要求不能用全量快照匹配代替：
 
-发布产物名称：
-
-```text
-luna-xiaomi17-g<项目提交前8位>-YYYYMMDD.zip
-Image-luna-xiaomi17-g<项目提交前8位>-YYYYMMDD
-```
-
-AnyKernel3 只能替换 `Image`，必须含 `kernel.string=Luna Kernel for Xiaomi 17` 与 `do.devicecheck=0`，不得携带或修改 DTB、DTBO、vendor modules、ramdisk 或 boot header。模板源码及许可证由依赖仓 [`ak3_template/`](https://github.com/LunaKernel/ci-dependencies/tree/build-inputs-v1-d082477/ak3_template) 维护，主仓 init 校验归档 SHA-256、安全解包并验证树摘要，build 使用其中固定的官方脚本基线与 Luna 差异补丁重新组装；BusyBox 和 MagiskBoot 必须来自 `.env` 固定来源并在使用前校验摘要，禁止重新提交预制模板 ZIP。IPSet 用户态模块从额外模块仓获取。
-
-Manager APK 属于配套交付检查，不是内核启动门禁。`.env` MUST 固定官方 main CI 的提交、run/artifact ID、归档与 APK SHA-256、版本、UAPI 和签名证书；更新 KernelSU 时一并审查兼容性。`patches/init.sh` 优先复用 `work/cache/ksu-manager/` 或已验证的现有 APK；`patches/build.sh` 只离线校验、记录来源并交付，校验签名证书与实际内核编译参数一致。APK MUST 纳入 `.build-artifacts`，由 `release.tsv` 的 `ksu_manager_apk` 指定，CI 产物导出不得遗漏；历史未要求 APK 的发布按原清单验证。缺少兼容官方产物时不得静默省略或宣称交付齐全。
-
-KernelSU 保持 built-in，不得借门禁重构改变交付边界。后续切换 LKM 须专项审计并保持单一安装入口，补齐模块交付、逐项依赖与真机加载检查；不能以 `.ko` 出现在 modules.order 代替验证。驻留 LKM 与新 Image 的完整闭包通过同等门禁后，才允许只更新 Image/已组装 boot。
+- **OTA 身份与 Binder**：构建校验固定 `system_dlkm.img` 的大小、SHA-256、AVB hashtree、EROFS 及清单绑定；重建清单要校验同 OTA 四分区和提取工具。103 个 `system_dlkm` 模块中，102 个严格兼容。唯一替代是内置 Rust Binder（含 Binderfs），关闭 C Binder 及其专用 Binderfs；保留 vendor hooks 和原始 cmdline，以 `CMDLINE_EXTEND` 追加 `module_blacklist=rust_binder`。用 `modules.builtin`、`modules.order`、`System.map` 及实际 cmdline 证明替代和屏蔽。旧 `.ko` 的身份、原始需求及无导出、无依赖或反向依赖证据仍保留，不宣称可加载。
+- **关键配置**：只交付 4 KiB；保持 SMP、PREEMPT、模块与 BASIC/EXTENDED_MODVERSIONS、GENDWARFKSYMS、vendor hooks、IKCONFIG、CFI、Rust、BPF JIT、module BTF、MODULE_ALLOW_BTF_MISMATCH 和 FUSE BPF。关闭 `LOCALVERSION_AUTO`、`TRIM_UNUSED_KSYMS`、强制模块签名和 Full/Thin LTO。遵循 stock 写回节流（`BLK_WBT=y`、`BLK_WBT_MQ=n`）、原生 Unicode/casefold 和 F2FS `LOOKUP_PERF`。
+- **设备及安全配置**：保持 `BPF_UNPRIV_DEFAULT_OFF` 与 seccomp；普通应用应为 `Seccomp: 2`，获准 root 可为 `0`。关闭 DMA-BUF system/CMA heaps、GUNYAH_QCOM_PLATFORM、ARM_SMMU、ARM_SMMU_V3、ARM_SMMU_V3_PKVM、QCOM_IOMMU；启用 ARM_PKVM_GUEST、VFIO_PKVM_IOMMU、PKVM_PVIOMMU。LSM 槽数精确匹配启用项，BBG 占一槽，KernelSU 不额外注册。
+- **编译身份**：固定 AOSP 工具链，Clang/Rust 的 LLVM 主版本一致，保持 Rust inline helpers。AutoFDO 必须用固定 common 自带的 `kernel.afdo`，核对 blob、摘要、LLVM 可读性和实际 C/Rust sample-use 命令；不得静默回退。保持 `LTO_NONE`、Profi 单路径增广，ExtTSP 仅用于有 profile 的函数。Rust 用 softfloat，以 `-strict-align,-neon` 收尾；只对 core 启用固定前端线程数，保留 jobserver、单 CGU；早期启动 C 仍严格对齐。
+- **交付**：AK3 仅替换 Image，不改 DTB/DTBO、vendor modules、ramdisk 或 boot header；保留 `kernel.string=Luna Kernel for Xiaomi 17`、`do.devicecheck=0`。从已校验的模板、BusyBox 和 MagiskBoot 组装，不提交预制 ZIP。Manager 必须来自匹配 KernelSU 的官方 main CI，验证提交、run/artifact、归档与 APK 摘要、版本、UAPI、实际签名证书；纳入 `.build-artifacts` 与 `release.tsv`，历史包按当时清单验证。KernelSU 维持 built-in；切换 LKM 须另行审计安装入口、模块交付、闭包及真机加载。
 
 ## 6. 真机验证
 
-当前验收基准为项目 `1d3c30f1945ad2c70bbf084886339649b3017123`，release `6.12.92-android16-luna-g1d3c30f1-4k`。用户于 2026-11-08 确认在 `pudding` / `OS4.0.6.0.XPCCNXM` 完成严格实机验收并通过，状态为 `accepted`。身份、构建审计与范围见 [验证记录](VALIDATION.md)。
+CI 通过后先交付 Telegram，新 Image 为 `awaiting-device`。仅用户对同一提交、Image SHA-256 与 OTA 完成验收后，才在[验证记录](VALIDATION.md)标记 `accepted`，不把旧包结论沿用到新包。
 
-每个新 Image 先完成完整构建、目标模块闭包与交付检查，再通过 Telegram 发送，状态为 `awaiting-device`。真机验收最后由用户完成，不阻塞 Telegram 推送；验收绑定项目提交、二进制摘要和 OTA，通过后在 [验证记录](VALIDATION.md) 中记录为 `accepted`。
-
-真机完成启动、全部预期模块加载、关键硬件和项目功能验证，并排除 panic、Oops、watchdog、关键模块加载失败及持续性严重错误。记录 `uname -a`、`/proc/version`、boot completed、slot/verified boot、cmdline、模块加载、Binder、BPF sysctl、dmesg、logcat 与 pstore。
-
-必须分别验证 KernelSU/SUSFS/BBG、SELinux/LSM 和 IPSet。环境隐藏可使属性显示为 green/locked；验收时必须结合 bootconfig 和测试环境说明，不能把预期隐藏行为误判为内核失败。
+真机核对启动完成、预期模块加载、关键硬件、Binder、KernelSU/SUSFS/BBG、SELinux/LSM、BPF 和 IPSet。记录 `uname -a`、`/proc/version`、槽位、bootconfig/cmdline、verified boot 与设备日志（dmesg、logcat、pstore）；排查 panic、Oops、watchdog 及持续严重错误。隐藏环境的 green/locked 属性不能单独证明启动状态。
 
 ## 7. 提交规范
 
-提交标题采用 `<type>: <准确精炼中文描述>`，类型限 `chore`、`feat`、`fix`、`refactor`、`docs`。pin、功能、可启动兼容性硬门禁、全量差异审计、打包和文档应独立审查。提交前执行 `git diff --check`、脚本语法检查和与风险相称的构建验证。
-
-不确定项先以固定上游、stock 模块闭包、`Module.symvers`、IKCONFIG、已验证 Image 和日志取证。放宽目标 OTA 可启动闭包硬门禁、关闭安全/调试能力、扩大来源或改变 Image-only 边界前，必须暂停并向用户说明；参考快照差异按第 3 节记录归档，不得用新参考值掩盖硬检查失败。
+提交按可回退的逻辑单元拆分；标题、来源和验证要求见[贡献说明](CONTRIBUTING.md)。放宽目标 OTA 闭包、关闭安全/调试能力、扩大来源或改变 Image-only 边界前，先说明影响并取得用户确认。
