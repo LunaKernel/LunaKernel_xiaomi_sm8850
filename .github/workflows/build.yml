@@ -62,13 +62,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/luna-apt-debs
           key: ${{ steps.apt_plan.outputs.apt_key }}
-      - name: Restore ccache
-        id: ccache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: work/cache/ccache
-          key: ${{ steps.meta.outputs.ccache_key }}
-          restore-keys: ${{ steps.meta.outputs.ccache_prefix }}-
       - name: Restore fixed small downloads
         id: downloads
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -149,6 +142,13 @@ jobs:
             ${{ steps.meta.outputs.toolchain_path }}
             ${{ steps.meta.outputs.toolchain_path }}.provenance.json
           key: ${{ steps.meta.outputs.toolchain_key }}
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: work/cache/ccache
+          key: ${{ steps.meta.outputs.ccache_key }}
+          restore-keys: ${{ steps.meta.outputs.ccache_prefix }}-
       - name: Apply patches and build with existing gates
         id: compile
         run: bash tools/ci/run_build.sh compile
