@@ -104,6 +104,12 @@ jobs:
           key: ${{ steps.meta.outputs.toolchain_key }}
       - name: Prepare and verify pinned sources and tools
         id: init
+        env:
+          CI_DOWNLOADS_HIT: ${{ steps.downloads.outputs.cache-hit }}
+          CI_MANAGER_HIT: ${{ steps.manager.outputs.cache-hit }}
+          CI_COMMON_HIT: ${{ steps.common.outputs.cache-hit }}
+          CI_BACKPORTS_HIT: ${{ steps.backports.outputs.cache-hit }}
+          CI_TOOLCHAIN_HIT: ${{ steps.toolchain.outputs.cache-hit }}
         run: bash tools/ci/run_build.sh init
       - name: Save verified small downloads
         if: ${{ !cancelled() && steps.init.outputs.downloads_save == 'true' && steps.downloads.outputs.cache-hit != 'true' }}

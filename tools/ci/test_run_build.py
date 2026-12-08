@@ -109,6 +109,10 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         binary.chmod(0o755)
         # 成功编排所需的最小证据桩；此处不重复测试 Kbuild 规则。
         files = {
+            TOOLCHAIN_PATH + '.provenance.json': 'verified by init stub\n',
+            'work/cache/ksu-manager/' + 'f' * 40 + '/KernelSU_fixture_123-release.apk': 'official APK fixture',
+            'work/tools/magisk/v31.1/Magisk-v31.1.apk': 'Magisk fixture',
+            'work/tools/anykernel3/' + 'b' * 40 + '/busybox-arm64': 'BusyBox fixture',
             "work/cache/kernel/scripts/kallsyms": "#!/bin/sh\nexit 0\n",
             "work/cache/kernel/scripts/.kallsyms.cmd": "cc scripts/kallsyms.c\n",
             f"{COMMON_SOURCE}/scripts/kallsyms.c": "token_syms\n",
@@ -241,6 +245,73 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
                 self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
                 self.assertEqual(self.read_assignments('github.output'),
                                  {name + '_save': 'true' for name in ready.split()})
+
+    def trace_save_scans(self):
+        # 只记录保存专用调用，require_run 的主仓状态检查仍走真实 git。
+        for tool, condition in [('du', 'true'), ('git', '[[ "$*" == *--ignored=matching* ]]')]:
+            binary = self.temp / 'bin' / tool
+            binary.write_text(f'#!/bin/bash\nif {condition}; then\n'
+                              f'  echo "{tool} $*" >> "$SCAN_LOG"\n'
+                              '  if [[ "$*" == *"${FAIL_SCAN:-never-match}"* ]]; then\n'
+                              '    [[ $0 != */du ]] || printf "1\\tpartial\\n"\n'
+                              '    exit 9\n  fi\nfi\n'
+                              f'exec /usr/bin/{tool} "$@"\n')
+            binary.chmod(0o755)
+        self.env['SCAN_LOG'] = str(self.temp / 'scans')
+        return Path(self.env['SCAN_LOG'])
+
+    def test_mixed_exact_hits_skip_only_save_scans(self):
+        scans = self.trace_save_scans()
+        archive = self.root / f'work/cache/downloads/ci-dependencies/{AK3_SHA}.tar'
+        archive.write_bytes(b'unused raw archive; hit must not rehash it')
+        result = self.run_step('init', CI_COMMON_HIT='true', CI_MANAGER_HIT='true', CI_DOWNLOADS_HIT='true',
+                               CI_TOOLCHAIN_HIT='false', CI_BACKPORTS_HIT='TRUE')
+        self.assert_success(result)
+        self.assertEqual(self.read_assignments('github.output'), {'toolchain_save': 'true', 'backports_save': 'true'})
+        calls = scans.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all('du -sb -- work/' in line for line in calls))
+        self.assertNotIn('模板原始归档', result.stderr)
+        scans.write_text('')
+        (self.temp / 'github.output').write_text('')
+        result = self.run_step('init', CI_BACKPORTS_HIT='true', CI_TOOLCHAIN_HIT='true')
+        self.assert_success(result)
+        self.assertEqual(self.read_assignments('github.output'), {'common_save': 'true', 'manager_save': 'true'})
+        self.assertIn('模板原始归档摘要不匹配', result.stderr)
+        self.assertTrue(all(COMMON_SOURCE in line for line in scans.read_text().splitlines()))
+        self.assert_calls(['init', 'init'])
+
+    def test_optional_scan_errors_never_save_that_component_or_change_init_exit(self):
+        self.trace_save_scans()
+        for rc in (0, 17):
+            for component, arg in [('toolchain', TOOLCHAIN_PATH), ('common', '--ignored=matching')]:
+                with self.subTest(rc=rc, component=component):
+                    (self.temp / 'github.output').write_text('')
+                    result = self.run_step('init', FAIL_SCAN=arg, MOCK_COMPONENT_FAILURE=str(rc))
+                    self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                    self.assertIn('[WARN] 不保存 ' + component, result.stderr)
+                    self.assertEqual(self.read_assignments('github.output'), {
+                        k + '_save': 'true' for k in ('manager', 'downloads', 'toolchain', 'common', 'backports')
+                        if k != component})
+
+    def test_hit_does_not_bypass_verified_source_path_gate_or_mask_failed_init(self):
+        path = self.root / TOOLCHAIN_PATH
+        outside = self.temp / 'outside-toolchain'
+        path.rename(outside)
+        path.symlink_to(outside, target_is_directory=True)
+        for init_rc, expected in [(0, 1), (17, 17)]:
+            with self.subTest(init_rc=init_rc):
+                result = self.run_step('init', CI_TOOLCHAIN_HIT='true', MOCK_COMPONENT_FAILURE=str(init_rc))
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertIn('路径不得经过符号链接', result.stderr)
+                self.assertNotIn('toolchain_save', self.read_assignments('github.output'))
+
+    def test_no_save_when_multi_path_cache_is_incomplete(self):
+        (self.root / (TOOLCHAIN_PATH + '.provenance.json')).unlink()
+        (self.root / ('work/tools/anykernel3/' + 'b' * 40 + '/busybox-arm64')).unlink()
+        self.assert_success(self.run_step('init'))
+        self.assertEqual(self.read_assignments('github.output'), {
+            k + '_save': 'true' for k in ('common', 'manager', 'backports')})
 
     def test_unverified_template_archive_does_not_enter_download_cache(self):
         archive = self.root / f'work/cache/downloads/ci-dependencies/{AK3_SHA}.tar'
@@ -493,8 +564,10 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.assertIn("[AUDIT] Kbuild 680 探测缓存优化证据不全", result.stdout)
 
     def test_packaging_cache_rejects_restored_symlink_before_init(self):
-        (self.root / 'work/tools/magisk').symlink_to(self.temp, target_is_directory=True)
-        result = self.run_step('init')
+        apk = self.root / 'work/tools/magisk/v31.1/Magisk-v31.1.apk'
+        apk.unlink()
+        apk.symlink_to(self.temp / 'outside.apk')
+        result = self.run_step('init', CI_DOWNLOADS_HIT='true')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('路径不得经过符号链接', result.stderr)
         self.assert_calls([])

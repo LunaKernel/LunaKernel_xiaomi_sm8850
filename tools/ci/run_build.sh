@@ -148,50 +148,66 @@ PY
 }
 
 publish_verified_caches() {
-    local name path bytes save paths status archive
-    paths="$(cache_paths)"
-    while IFS=$'\t' read -r name path; do
-        [[ -f "${LUNA_CI_CACHE_READY_DIR}/${name}" ]] || continue
-        python3 - "${path}" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, 'tools')
-from release_artifacts import checked_path
-path = checked_path(Path.cwd(), sys.argv[1])
-if not path.is_dir():
-    raise SystemExit('已验证来源缓存目录缺失: ' + str(path))
-PY
-        bytes="$(du -sb -- "${path}" | cut -f1)"
-        save=true
-        if [[ "${name}" == common ]]; then
-            # init 允许后续补丁脚本复核已有差异，common 缓存只接受干净树。
-            status="$(git -C "${path}" status --porcelain=v1 --untracked-files=all --ignored=matching)"
-            [[ -z "${status}" ]] || save=false
-        fi
-        printf '[CACHE] %s bytes=%s save=%s path=%s\n' "${name}" "${bytes}" "${save}" "${path}"
-        printf '%s_save=%s\n' "${name}" "${save}" >> "${GITHUB_OUTPUT:?}"
-    done <<< "${paths}"
-    if [[ -f "${LUNA_CI_CACHE_READY_DIR}/manager" ]]; then
-        printf 'manager_save=true\n' >> "${GITHUB_OUTPUT:?}"
-    fi
-    if [[ -f "${LUNA_CI_CACHE_READY_DIR}/downloads" ]]; then
-        # 本地复用已验模板树时不一定读取过原始归档；不把未验归档带进下载缓存。
-        archive="work/cache/downloads/ci-dependencies/${AK3_TEMPLATE_SHA256}.tar"
-        if python3 - "${archive}" <<'PY'
+    # 单个进程处理标记与资格；由子进程的实际退出码判定，不依赖条件上下文中的 Bash errexit。
+    python3 - "$1" "$2" <<'PY'
 import os
 from pathlib import Path
+import subprocess
 import sys
 sys.path.insert(0, 'tools')
 from ci_dependencies import local_path, sha256
-path = local_path(Path.cwd(), sys.argv[1])
-sys.exit(0 if path.is_file() and sha256(path) == os.environ['AK3_TEMPLATE_SHA256'] else 1)
+from release_artifacts import checked_path
+
+root = Path.cwd()
+env = os.environ
+ready = Path(env['LUNA_CI_CACHE_READY_DIR'])
+dirs = dict(line.split('\t') for line in sys.argv[1].splitlines())
+hard_failure = False
+for name in (*dirs, 'manager', 'downloads'):
+    marker = ready / name
+    if marker.is_symlink() or not marker.is_file():
+        continue
+    # 保留已有的已验来源路径检查；命中只豁免后面的保存扫描，不证明来源安全。
+    if name in dirs:
+        try:
+            if not checked_path(root, dirs[name]).is_dir():
+                raise ValueError('已验证来源缓存目录缺失: ' + dirs[name])
+        except (ValueError, OSError) as error:
+            print('[FAIL]', error, file=sys.stderr)
+            hard_failure = True
+            continue
+    if env.get('CI_' + name.upper() + '_HIT') == 'true':
+        continue
+    save = 'true'
+    try:
+        # 只对准备保存的组件确认全部成员仍在；不重复 init 的内容验证。
+        members = []
+        if name == 'toolchain':
+            members = [dirs[name] + '.provenance.json']
+        elif name == 'manager':
+            members = ['work/cache/ksu-manager/' + env['KSU_MANAGER_COMMIT'] + '/' + env['KSU_MANAGER_APK_NAME']]
+        elif name == 'downloads':
+            archive = 'work/cache/downloads/ci-dependencies/' + env['AK3_TEMPLATE_SHA256'] + '.tar'
+            members = [*sys.argv[2].splitlines(), env['ANDROID17_STOCK_SYSTEM_DLKM_IMAGE'], archive]
+        for relative in members:
+            if not local_path(root, relative).is_file():
+                raise ValueError('缓存成员缺失: ' + relative)
+        if name in dirs:
+            path = dirs[name]
+            size = int(subprocess.check_output(['du', '-sb', '--', path]).split(b'\t', 1)[0])
+            if name == 'common' and subprocess.check_output(
+                    ['git', '-C', path, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching']):
+                save = 'false'
+            print(f'[CACHE] {name} bytes={size} save={save} path={path}')
+        elif name == 'downloads' and sha256(root / archive) != env['AK3_TEMPLATE_SHA256']:
+            # 已验模板树不代表可保存未使用的原始归档。
+            raise ValueError('AK3 模板原始归档摘要不匹配')
+        with open(env['GITHUB_OUTPUT'], 'a') as output:
+            print(f'{name}_save={save}', file=output)
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f'[WARN] 不保存 {name} 缓存: {error}', file=sys.stderr)
+sys.exit(int(hard_failure))
 PY
-        then
-            printf 'downloads_save=true\n' >> "${GITHUB_OUTPUT:?}"
-        else
-            printf '[CACHE] 不保存小型下载：缺少已验证的 AK3 模板原始归档\n'
-        fi
-    fi
 }
 
 prepare_run_directory() {
@@ -317,14 +333,16 @@ case "${1:-}" in
         prepare_run_directory
         case "$1" in
             init)
-                validate_fixed_dependencies
-                packing_cache_paths >/dev/null
+                paths="$(cache_paths)"
+                packing="$(packing_cache_paths)"
                 LUNA_CI_CACHE_READY_DIR="$(mktemp -d "${ROOT}/${CI_RUN_DIR}/verified.XXXXXXXX")"
                 export LUNA_CI_CACHE_READY_DIR
                 status=0
                 phase init bash patches/init.sh || status=$?
-                publish_verified_caches
-                exit "${status}"
+                cache_status=0
+                publish_verified_caches "${paths}" "${packing}" || cache_status=$?
+                (( status == 0 )) || exit "${status}"
+                exit "${cache_status}"
                 ;;
             compile) compile ;;
             export) export_delivery ;;
