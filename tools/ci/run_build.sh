@@ -73,6 +73,7 @@ PY
 
 check_input() {
     python3 "${ROOT}/tools/ci_dependencies.py" check-input-pins --workspace "${ROOT}"
+    python3 "${ROOT}/tools/stock_module_exports.py" check-input --workspace "${ROOT}"
 }
 
 require_run() {
@@ -88,8 +89,9 @@ require_run() {
 metadata() {
     require_run
     check_input
-    local build_id checkout_gc paths packing name path
+    local build_id checkout_gc paths packing name path toolchain_key
     paths="$(cache_paths)"
+    toolchain_key="$(python3 "${ROOT}/tools/ci_dependencies.py" toolchain-cache-key --workspace "${ROOT}")"
     packing="$(packing_cache_paths)"
     # checkout 关闭自动 gc；只移除已知附加项，不扩大项目 Git 配置白名单。
     checkout_gc="$(git config --local --get-all gc.auto || true)"
@@ -135,17 +137,21 @@ print('manager_key=luna-manager-v1-' + os.environ['KSU_MANAGER_APK_SHA256'])
 print('common_key=luna-common-v2-ubuntu24-x64-' + identity(('COMMON_REPO', 'COMMON_COMMIT')))
 # 只使用精确 key；归档下载缓存与解包内容/安装树缓存分别按内容标识。
 print('backports_key=luna-backports-v1-ubuntu24-x64-' + os.environ['BACKPORT_BUNDLE_MANIFEST_SHA256'])
-print('toolchain_key=luna-toolchain-v1-ubuntu24-x64-' + os.environ['CI_TOOLCHAIN_TREE_SHA256'])
 PY
+    printf 'toolchain_key=%s\n' "${toolchain_key}" >> "${GITHUB_OUTPUT}"
+    [[ "${KSU_MANAGER_COMMIT}" =~ ^[0-9a-f]{40}$ &&
+       "${KSU_MANAGER_APK_NAME}" =~ ^KernelSU_[A-Za-z0-9.+-]+_[0-9]+-release\.apk$ ]] || fail 'Manager 缓存路径 pin 无效'
+    printf 'manager_path=work/cache/ksu-manager/%s/%s\n' "${KSU_MANAGER_COMMIT}" "${KSU_MANAGER_APK_NAME}" >> "${GITHUB_OUTPUT}"
     while IFS=$'\t' read -r name path; do
         printf '%s_path=%s\n' "${name}" "${path}" >> "${GITHUB_OUTPUT}"
     done <<< "${paths}"
 }
 
-cache_sizes() {
-    local name path bytes save paths status
+publish_verified_caches() {
+    local name path bytes save paths status archive
     paths="$(cache_paths)"
     while IFS=$'\t' read -r name path; do
+        [[ -f "${LUNA_CI_CACHE_READY_DIR}/${name}" ]] || continue
         python3 - "${path}" <<'PY'
 import sys
 from pathlib import Path
@@ -165,6 +171,27 @@ PY
         printf '[CACHE] %s bytes=%s save=%s path=%s\n' "${name}" "${bytes}" "${save}" "${path}"
         printf '%s_save=%s\n' "${name}" "${save}" >> "${GITHUB_OUTPUT:?}"
     done <<< "${paths}"
+    if [[ -f "${LUNA_CI_CACHE_READY_DIR}/manager" ]]; then
+        printf 'manager_save=true\n' >> "${GITHUB_OUTPUT:?}"
+    fi
+    if [[ -f "${LUNA_CI_CACHE_READY_DIR}/downloads" ]]; then
+        # 本地复用已验模板树时不一定读取过原始归档；不把未验归档带进下载缓存。
+        archive="work/cache/downloads/ci-dependencies/${AK3_TEMPLATE_SHA256}.tar"
+        if python3 - "${archive}" <<'PY'
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tools')
+from ci_dependencies import local_path, sha256
+path = local_path(Path.cwd(), sys.argv[1])
+sys.exit(0 if path.is_file() and sha256(path) == os.environ['AK3_TEMPLATE_SHA256'] else 1)
+PY
+        then
+            printf 'downloads_save=true\n' >> "${GITHUB_OUTPUT:?}"
+        else
+            printf '[CACHE] 不保存小型下载：缺少已验证的 AK3 模板原始归档\n'
+        fi
+    fi
 }
 
 prepare_run_directory() {
@@ -292,9 +319,12 @@ case "${1:-}" in
             init)
                 validate_fixed_dependencies
                 packing_cache_paths >/dev/null
-                phase init bash patches/init.sh
-                phase verify-stock python3 "${ROOT}/tools/ci_dependencies.py" check-stock-image --workspace "${ROOT}"
-                cache_sizes
+                LUNA_CI_CACHE_READY_DIR="$(mktemp -d "${ROOT}/${CI_RUN_DIR}/verified.XXXXXXXX")"
+                export LUNA_CI_CACHE_READY_DIR
+                status=0
+                phase init bash patches/init.sh || status=$?
+                publish_verified_caches
+                exit "${status}"
                 ;;
             compile) compile ;;
             export) export_delivery ;;

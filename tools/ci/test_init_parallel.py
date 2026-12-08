@@ -194,6 +194,50 @@ class InitParallelTests(unittest.TestCase):
                     if entry.name != "mock.py":
                         entry.unlink()
 
+    def test_verified_task_survives_sibling_or_packing_failure(self):
+        startup = SOURCE[SOURCE.index('\nprepare_build_dependencies\n'):SOURCE.index('\nlog_success "源码与编译环境初始化完成"')]
+        script = r'''
+set -euo pipefail
+log_step() { :; }; die() { exit 1; }
+''' + FUNCTIONS + '\n' + '\n'.join(function(name) for name in (
+            'cache_ready', 'prepare_verified_toolchain', 'prepare_build_dependencies',
+            'prepare_magiskboot', 'prepare_anykernel_tools')) + r'''
+validate_init_fetch_jobs
+setup_toolchain() {
+    if [[ "$FAIL" == toolchain ]]; then
+        until [[ -f "$LUNA_CI_CACHE_READY_DIR/backports" ]]; do sleep 0.01; done
+        return 7
+    fi
+}
+prepare_kernel_sources() {
+    if [[ "$FAIL" == sources ]]; then
+        until [[ -f "$LUNA_CI_CACHE_READY_DIR/toolchain" ]]; do sleep 0.01; done
+        return 7
+    fi
+    cache_ready common; cache_ready manager; cache_ready backports
+}
+curl() { printf '%s\n' "$@" > "$MOCK_ROOT/curl.args"; return 28; }
+if [[ "$FAIL" == busybox ]]; then prepare_magiskboot() { :; }; fi
+''' + startup
+        sources = {'common', 'manager', 'backports'}
+        for failure, ready in [('sources', {'toolchain'}), ('toolchain', sources),
+                               ('magisk', sources | {'toolchain'}), ('busybox', sources | {'toolchain'})]:
+            with self.subTest(failure=failure):
+                marks = self.root / failure
+                marks.mkdir()
+                result = subprocess.run([BASH, '-c', script], env={**os.environ,
+                    'INIT_FETCH_JOBS': '2', 'FAIL': failure, 'MOCK_ROOT': str(self.root),
+                    'LUNA_CI_CACHE_READY_DIR': str(marks), 'ENVIRONMENT_DIR': str(self.root / 'tools'),
+                    'MAGISK_VERSION': '1', 'MAGISK_APK_URL': 'fixture',
+                    'AK3_ARM64_TOOLS_COMMIT': 'a' * 40, 'AK3_BUSYBOX_URL': 'fixture'},
+                    capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual({p.name for p in marks.iterdir()}, ready)
+                if failure in ('magisk', 'busybox'):
+                    args = (self.root / 'curl.args').read_text().splitlines()
+                    for option in ('--connect-timeout', '--max-time', '--retry-max-time'):
+                        self.assertGreater(int(args[args.index(option) + 1]), 0)
+
     def test_signals_reap_workers_and_stop_descendants(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=sig):

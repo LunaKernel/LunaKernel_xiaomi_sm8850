@@ -17,12 +17,33 @@ class ActiveManifestTests(unittest.TestCase):
     def test_checked_in_manifests_match_the_active_pin_and_each_other(self):
         root = TOOLS.parent
         pins = dict(line.split('=', 1) for line in (root / '.env').read_text().splitlines()
-                    if line.startswith(('ANDROID17_STOCK_ABI_MANIFEST=', 'ANDROID17_STOCK_ABI_SHA256=')))
-        abi = root / pins['ANDROID17_STOCK_ABI_MANIFEST']
-        body = abi.read_bytes()
-        self.assertEqual(hashlib.sha256(body).hexdigest(), pins['ANDROID17_STOCK_ABI_SHA256'])
-        exports.checked_owners(abi.with_name('xiaomi17-android17-stock-module-exports.tsv').read_bytes(),
-                              body.decode('ascii'))
+                    if line.startswith('ANDROID17_STOCK_'))
+        exports.check_input(root, pins)
+
+    def test_preflight_rejects_stale_binding_bad_rows_and_count_without_downloads(self):
+        root = TOOLS.parent
+        pins = dict(line.split('=', 1) for line in (root / '.env').read_text().splitlines()
+                    if line.startswith('ANDROID17_STOCK_'))
+        rel = Path(pins['ANDROID17_STOCK_ABI_MANIFEST'])
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            abi = work / rel
+            abi.parent.mkdir(parents=True)
+            sidecar = rel.with_name('xiaomi17-android17-stock-module-exports.tsv')
+            (work / sidecar).write_bytes((root / sidecar).read_bytes())
+            data = (root / rel).read_bytes()
+            abi.write_bytes(data)
+            for key in ('ANDROID17_STOCK_ABI_SHA256', 'ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT',
+                        'ANDROID17_STOCK_SYSTEM_DLKM_SHA256', 'ANDROID17_STOCK_ABI_TUPLE_COUNT'):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    exports.check_input(work, {**pins, key: 'wrong'})
+            for line in (b'malformed row', data.splitlines()[-1]):
+                changed = data + line + b'\n'
+                abi.write_bytes(changed)
+                with self.subTest(row=line), self.assertRaises(ValueError):
+                    exports.check_input(work, {**pins, 'ANDROID17_STOCK_ABI_SHA256': hashlib.sha256(changed).hexdigest(),
+                                               'ANDROID17_STOCK_ABI_COUNT': str(int(pins['ANDROID17_STOCK_ABI_COUNT']) + 1),
+                                               'ANDROID17_STOCK_ABI_TUPLE_COUNT': str(int(pins['ANDROID17_STOCK_ABI_COUNT']) + 1)})
 
 
 class StockExportTests(unittest.TestCase):

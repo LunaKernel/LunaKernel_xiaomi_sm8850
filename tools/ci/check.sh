@@ -50,9 +50,9 @@ from pathlib import Path
 for path in (*Path('tools').glob('*.py'), *Path('tools/ci').glob('*.py')):
     compile(path.read_text(), str(path), 'exec')
 PY
-python3 -m unittest discover -s tools/ci -p 'test_*.py'
-# 这里只验证固定输入 pin；真实镜像在 init 下载后及 build 中检查。
+# 先检查 checkout 内的固定输入与清单，无需下载依赖；随后执行完整离线回归。
 bash tools/ci/run_build.sh check-input
+python3 -m unittest discover -s tools/ci -p 'test_*.py'
 
 # actionlint 是固定摘要的宿主检查工具，留在可复用工具目录。
 checker="work/tools/ci/actionlint-${CI_ACTIONLINT_VERSION}"

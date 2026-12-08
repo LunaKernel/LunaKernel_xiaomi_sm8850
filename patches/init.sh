@@ -123,10 +123,6 @@ verify_no_hidden_index_flags() {
         die "${label} 存在 skip-worktree/assume-unchanged 标记，无法证明源码状态:\n${hidden}"
 }
 
-tree_sha256() {
-    python3 "${HOST_WORKSPACE_DIR}/tools/tree_sha256.py" "$1"
-}
-
 ensure_repo() {
     local label="$1" target_dir="$2" repo_url="$3" branch="$4" commit="$5" allow_dirty="${6:-0}"
     local actual_url head history="${7:-shallow}"
@@ -337,25 +333,15 @@ prepare_stock_tools() {
     chmod 0755 "${stock_tools_dir}/lib64/libc++.so"
 }
 
-verify_installed_toolchain() {
-    [ -e "${CI_TOOLCHAIN_DIR}" ] || return 1
-    [ -d "${CI_TOOLCHAIN_DIR}" ] && [ ! -L "${CI_TOOLCHAIN_DIR}" ] || die "固定工具链安装路径异常"
-    local actual
-    actual="$(tree_sha256 "${CI_TOOLCHAIN_DIR}")" || die "无法校验固定工具链安装树"
-    [ "${actual}" = "${CI_TOOLCHAIN_TREE_SHA256}" ] || die "固定工具链安装树摘要不匹配，拒绝覆盖: ${actual}"
-    verify_toolchain_identity
-    log_success "固定工具链安装树完整性校验通过"
-}
-
 validate_dependency_pins() {
     local key
     local pins=(BACKPORT_BUNDLE_MANIFEST_SHA256 BACKPORT_BUNDLE_SHA256 BACKPORT_BUNDLE_URL
-        CI_TOOLCHAIN_BUNDLE_SHA256 CI_TOOLCHAIN_BUNDLE_URL)
+        CI_TOOLCHAIN_BUNDLE_SHA256 CI_TOOLCHAIN_BUNDLE_URL CI_TOOLCHAIN_PROVENANCE_SHA256)
     for key in "${pins[@]}"; do
         [[ -n "${!key:-}" ]] || die "固定依赖 pin 不完整: ${key}"
     done
     for key in BACKPORT_BUNDLE_MANIFEST_SHA256 BACKPORT_BUNDLE_SHA256 \
-        CI_TOOLCHAIN_BUNDLE_SHA256 CI_TOOLCHAIN_TREE_SHA256; do
+        CI_TOOLCHAIN_BUNDLE_SHA256 CI_TOOLCHAIN_TREE_SHA256 CI_TOOLCHAIN_PROVENANCE_SHA256; do
         [[ "${!key:-}" =~ ^[0-9a-f]{64}$ ]] || die "固定依赖摘要无效: ${key}"
     done
     for key in BACKPORT_BUNDLE_URL CI_TOOLCHAIN_BUNDLE_URL; do
@@ -366,12 +352,12 @@ validate_dependency_pins() {
 
 setup_toolchain() {
     local prepared
-    mkdir -p "${DL_DIR}" "$(dirname "${CI_TOOLCHAIN_DIR}")"
-    if verify_installed_toolchain; then return; fi
+    # 冷热安装统一先核对生产端来源清单和安装树，再执行工具读取版本。
     prepared="$(python3 "${HOST_WORKSPACE_DIR}/tools/ci_dependencies.py" prepare-toolchain \
         --workspace "${HOST_WORKSPACE_DIR}")" || die "固定工具链包准备失败"
     [ "${prepared}" = "${CI_TOOLCHAIN_DIR}" ] || die "固定工具链包安装目录不匹配: ${prepared}"
-    verify_installed_toolchain || die "固定工具链包安装树不匹配"
+    verify_toolchain_identity
+    log_success "固定工具链来源、安装树与编译器版本校验通过"
 }
 
 prepare_magiskboot() {
@@ -385,7 +371,7 @@ prepare_magiskboot() {
     if [ ! -f "${apk_path}" ]; then
         part_path="${apk_path}.part"
         log_step "下载官方 Magisk v${MAGISK_VERSION}，准备 arm64 magiskboot"
-        curl --proto '=https' --tlsv1.2 -fSL --retry 3 \
+        curl --proto '=https' --tlsv1.2 -fSL --connect-timeout 15 --max-time 120 --retry 2 --retry-max-time 240 \
             --header 'Accept: application/octet-stream' \
             -o "${part_path}" "${MAGISK_APK_URL}" || die "Magisk v${MAGISK_VERSION} 下载失败"
         actual_sha256="$(sha256sum "${part_path}" | awk '{ print $1 }')"
@@ -419,7 +405,7 @@ prepare_anykernel_tools() {
     if [ ! -f "${binary_path}" ]; then
         part_path="${binary_path}.part"
         log_step "下载固定 AnyKernel3 arm64 BusyBox"
-        curl --proto '=https' --tlsv1.2 -fSL --retry 3 \
+        curl --proto '=https' --tlsv1.2 -fSL --connect-timeout 15 --max-time 120 --retry 2 --retry-max-time 240 \
             -o "${part_path}" "${AK3_BUSYBOX_URL}" || die "AnyKernel3 BusyBox 下载失败"
         actual_sha256="$(sha256sum "${part_path}" | awk '{ print $1 }')"
         [ "${actual_sha256}" = "${AK3_BUSYBOX_SHA256}" ] || \
@@ -435,8 +421,18 @@ prepare_anykernel_tools() {
     log_success "AnyKernel3 arm64 BusyBox 校验通过"
 }
 
+# 仅 CI 设置本次 init 的独占目录。独立入口不创建标记；中断的任务不得标记成功。
+cache_ready() {
+    [[ -z "${LUNA_CI_CACHE_READY_DIR:-}" ]] || : > "${LUNA_CI_CACHE_READY_DIR}/$1"
+}
+
+prepare_verified_toolchain() {
+    setup_toolchain
+    cache_ready toolchain
+}
+
 prepare_build_dependencies() {
-    run_init_tasks prepare_kernel_sources setup_toolchain
+    run_init_tasks prepare_kernel_sources prepare_verified_toolchain
 }
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-$0}"
@@ -578,6 +574,8 @@ prepare_kernel_sources() {
     [ -f "${AUTOFDO_PROFILE}" ] && [ ! -L "${AUTOFDO_PROFILE}" ] || die "官方 AutoFDO profile 缺失或为符号链接"
     [ "$(sha256sum "${AUTOFDO_PROFILE}" | awk '{ print $1 }')" = "${AOSP_AUTOFDO_PROFILE_SHA256}" ] || die "官方 AutoFDO profile SHA-256 不匹配"
     log_success "固定 common 自带的官方 AutoFDO profile 摘要检查通过"
+    verify_source_baseline
+    cache_ready common
     if [ "${ENABLE_KERNELSU}" = "1" ]; then
         ensure_repo "KernelSU ${KSU_REF}" "${KSU_DIR}" "${KSU_REPO}" "${KSU_REF}" "${KSU_COMMIT}" "${ENABLE_SUSFS}" full
         if [ -f "$(git -C "${KSU_DIR}" rev-parse --absolute-git-dir)/shallow" ]; then
@@ -595,6 +593,7 @@ prepare_kernel_sources() {
             --workspace "${HOST_WORKSPACE_DIR}" --ksu-dir "${KSU_DIR}")" || \
             die "官方 KernelSU Manager 准备失败"
         log_success "官方 KernelSU Manager 已准备: ${KSU_MANAGER_APK}"
+        cache_ready manager
     fi
     if [ "${ENABLE_SUSFS}" = "1" ]; then
         [ "${ENABLE_KERNELSU}" = "1" ] || die "SUSFS 需要先启用官方 KernelSU"
@@ -620,13 +619,13 @@ prepare_kernel_sources() {
         --workspace "${HOST_WORKSPACE_DIR}")" || die "固定回移包准备失败"
     [ -d "${BACKPORT_BUNDLE_DIR}" ] || die "固定回移包目录缺失: ${BACKPORT_BUNDLE_DIR}"
     log_success "固定回移包已准备并通过验证: ${BACKPORT_BUNDLE_DIR}"
-
-    verify_source_baseline
+    cache_ready backports
 }
 
 prepare_build_dependencies
 prepare_magiskboot
 prepare_anykernel_tools
+cache_ready downloads
 
 log_success "源码与编译环境初始化完成"
 log_info "soc-repo: ${SOC_DIR}"

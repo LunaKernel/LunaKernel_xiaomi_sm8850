@@ -71,7 +71,7 @@ jobs:
         id: manager
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: work/cache/ksu-manager
+          path: ${{ steps.meta.outputs.manager_path }}
           key: ${{ steps.meta.outputs.manager_key }}
       - name: Restore clean common source
         id: common
@@ -91,45 +91,49 @@ jobs:
         env:
           TAR_OPTIONS: --same-permissions
         with:
-          path: ${{ steps.meta.outputs.toolchain_path }}
+          path: |
+            ${{ steps.meta.outputs.toolchain_path }}
+            ${{ steps.meta.outputs.toolchain_path }}.provenance.json
           key: ${{ steps.meta.outputs.toolchain_key }}
       - name: Prepare and verify pinned sources and tools
         id: init
         run: bash tools/ci/run_build.sh init
       - name: Save verified small downloads
-        if: steps.init.outcome == 'success' && steps.downloads.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.init.outputs.downloads_save == 'true' && steps.downloads.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.meta.outputs.downloads_paths }}
           key: ${{ steps.meta.outputs.downloads_key }}
       - name: Save verified Manager
-        if: steps.init.outcome == 'success' && steps.manager.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.init.outputs.manager_save == 'true' && steps.manager.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: work/cache/ksu-manager
+          path: ${{ steps.meta.outputs.manager_path }}
           key: ${{ steps.meta.outputs.manager_key }}
       - name: Save verified clean common source
-        if: steps.init.outcome == 'success' && steps.common.outputs.cache-hit != 'true' && steps.init.outputs.common_save == 'true'
+        if: ${{ !cancelled() && steps.init.outputs.common_save == 'true' && steps.common.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.meta.outputs.common_path }}
           key: ${{ steps.meta.outputs.common_key }}
       - name: Save verified fixed backports
-        if: steps.init.outcome == 'success' && steps.backports.outputs.cache-hit != 'true' && steps.init.outputs.backports_save == 'true'
+        if: ${{ !cancelled() && steps.init.outputs.backports_save == 'true' && steps.backports.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.meta.outputs.backports_path }}
           key: ${{ steps.meta.outputs.backports_key }}
       - name: Save verified fixed toolchain installation
-        if: steps.init.outcome == 'success' && steps.toolchain.outputs.cache-hit != 'true' && steps.init.outputs.toolchain_save == 'true'
+        if: ${{ !cancelled() && steps.init.outputs.toolchain_save == 'true' && steps.toolchain.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ steps.meta.outputs.toolchain_path }}
+          path: |
+            ${{ steps.meta.outputs.toolchain_path }}
+            ${{ steps.meta.outputs.toolchain_path }}.provenance.json
           key: ${{ steps.meta.outputs.toolchain_key }}
       - name: Apply patches and build with existing gates
         id: compile

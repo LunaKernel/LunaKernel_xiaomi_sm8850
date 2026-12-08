@@ -244,10 +244,6 @@ reject_git_object_overrides() {
     fi
 }
 
-tree_sha256() {
-    python3 "${HOST_WORKSPACE_DIR}/tools/tree_sha256.py" "$1"
-}
-
 normalize_archive_timestamps() {
     local root="$1"
     [ -d "${root}" ] || die "归档暂存目录不存在: ${root}"
@@ -1187,32 +1183,11 @@ verify_android17_stock_rust_binder_replacement() {
 }
 
 verify_android17_stock_abi() {
-    local all_symvers="$1" actual_count missing_symbols mismatched_symbols
+    local all_symvers="$1" missing_symbols mismatched_symbols
     local stock_tuples stock_tuple_count stock_tuple_sha256
-    [ -s "${ANDROID17_STOCK_ABI_FILE}" ] || die "缺少小米 17 Android 17 stock ABI 清单"
+    # 固定输入已在编译前预检；消费时核对身份，避免预检之后被替换。
     [ "$(sha256sum "${ANDROID17_STOCK_ABI_FILE}" | awk '{ print $1 }')" = \
       "${ANDROID17_STOCK_ABI_SHA256}" ] || die "Android 17 stock ABI 清单 SHA-256 不匹配"
-    grep -Fx '# Luna Kernel Xiaomi 17 Android 17 stock-common ABI evidence v5' \
-        "${ANDROID17_STOCK_ABI_FILE}" >/dev/null || die "Android 17 stock ABI 清单版本错误"
-    grep -Fx "# system_dlkm.img: bytes=${ANDROID17_STOCK_SYSTEM_DLKM_SIZE} sha256:${ANDROID17_STOCK_SYSTEM_DLKM_SHA256}" \
-        "${ANDROID17_STOCK_ABI_FILE}" >/dev/null || die "system_dlkm 身份未绑定到 ABI 清单"
-    grep -Fx "# system_dlkm fingerprint: ${ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT}" \
-        "${ANDROID17_STOCK_ABI_FILE}" >/dev/null || die "system_dlkm fingerprint 未绑定到 ABI 清单"
-    grep -Fx "# system_dlkm unique release: ${ANDROID17_STOCK_SYSTEM_DLKM_RELEASE}" \
-        "${ANDROID17_STOCK_ABI_FILE}" >/dev/null || die "system_dlkm release 未绑定到 ABI 清单"
-    grep -Fx "# normalized stock modules.order: entries=${ANDROID17_STOCK_MODULE_COUNT} sha256:${ANDROID17_STOCK_MODULES_ORDER_SHA256}; target module matrix is not frozen" \
-        "${ANDROID17_STOCK_ABI_FILE}" >/dev/null || die "stock modules.order 证据未绑定到 system_dlkm 清单"
-    awk -F '\t' '
-        /^#/ || NF == 0 { next }
-        NF != 2 || length($1) != 10 || substr($1, 1, 2) != "0x" ||
-        substr($1, 3) !~ /^[0-9a-f]+$/ || $2 !~ /^[A-Za-z_][A-Za-z0-9_]*$/ { exit 1 }
-    ' "${ANDROID17_STOCK_ABI_FILE}" || die "Android 17 stock ABI 清单格式非法"
-    actual_count="$(awk -F '\t' '!/^#/ && NF { count++ } END { print count + 0 }' \
-        "${ANDROID17_STOCK_ABI_FILE}")"
-    [ "${actual_count}" = "${ANDROID17_STOCK_ABI_COUNT}" ] || \
-        die "Android 17 stock ABI 清单数量错误: ${actual_count}"
-    awk -F '\t' '!/^#/ && NF { print $2 }' "${ANDROID17_STOCK_ABI_FILE}" | \
-        LC_ALL=C sort -cu || die "Android 17 stock ABI 清单未按符号排序或存在重复"
 
     # 清单与已验证的 Module.symvers 都按符号排序。
     missing_symbols="$(LC_ALL=C comm -23 \
@@ -1247,7 +1222,7 @@ verify_android17_stock_abi() {
         --manifest "${ANDROID17_STOCK_EXPORTS_FILE}" --abi "${ANDROID17_STOCK_ABI_FILE}" \
         --symvers "${all_symvers}" || die "stock 模块导出清单校验失败或与 vmlinux 同名冲突"
     verify_android17_stock_rust_binder_replacement "${all_symvers}"
-    log_success "小米 17 固定 OTA 模块闭包硬门禁通过 (${actual_count} 个 vmlinux 依赖及完整 tuple)"
+    log_success "小米 17 固定 OTA 模块闭包硬门禁通过 (${stock_tuple_count} 个 vmlinux 依赖及完整 tuple)"
 }
 
 verify_android17_stock_system_dlkm_identity() {
@@ -1653,12 +1628,12 @@ EXPECTED_RELEASE="${COMMON_VERSION}${KERNEL_LOCALVERSION}"
 EXPECTED_VERSION_LINE="Linux version ${EXPECTED_RELEASE} (${KERNEL_BUILD_USER}@${KERNEL_BUILD_HOST}) (${CI_CLANG_VERSION_LINE:?缺少 Clang 版本 pin}, ${CI_LLD_VERSION_TEXT:?缺少 LLD 版本 pin}) #${KERNEL_BUILD_VERSION} SMP PREEMPT ${KERNEL_BUILD_TIMESTAMP}"
 
 ENVIRONMENT_DIR="$(resolve_workspace_path "${BUILD_ENVIRONMENT_DIR:-work/tools}")"
-CI_TOOLCHAIN_DIR="${ENVIRONMENT_DIR}/toolchain/${CI_TOOLCHAIN_NAME:?缺少工具链目录 pin}"
+CI_TOOLCHAIN_DIR="$(python3 "${HOST_WORKSPACE_DIR}/tools/ci_dependencies.py" check-toolchain \
+    --workspace "${HOST_WORKSPACE_DIR}")" || die "工具链来源或安装树校验失败，请运行 ./patches/init.sh"
 MAGISKBOOT_ARM64_PATH="${ENVIRONMENT_DIR}/magisk/v${MAGISK_VERSION}/magiskboot-arm64"
 AK3_TEMPLATE_DIR="$(python3 "${HOST_WORKSPACE_DIR}/tools/ci_dependencies.py" ak3-check \
     --workspace "${HOST_WORKSPACE_DIR}")" || die "固定 AK3 模板未准备或内容不匹配"
 AK3_BUSYBOX_PATH="${ENVIRONMENT_DIR}/anykernel3/${AK3_ARM64_TOOLS_COMMIT}/busybox-arm64"
-CI_TOOLCHAIN_TREE_SHA256="${CI_TOOLCHAIN_TREE_SHA256:?缺少工具链安装树 pin}"
 
 [ -x "${CI_TOOLCHAIN_DIR}/bin/clang" ] || die "工具链未初始化，请先运行 ./patches/init.sh"
 [ -x "${CI_TOOLCHAIN_DIR}/rust/bin/rustc" ] || die "Rust 工具链未初始化，请先运行 ./patches/init.sh"
@@ -1670,9 +1645,8 @@ CI_TOOLCHAIN_TREE_SHA256="${CI_TOOLCHAIN_TREE_SHA256:?缺少工具链安装树 p
 [ -x "${AK3_BUSYBOX_PATH}" ] || die "AnyKernel3 arm64 BusyBox 未初始化，请先运行 ./patches/init.sh"
 [ "$(sha256sum "${AK3_BUSYBOX_PATH}" | awk '{ print $1 }')" = "${AK3_BUSYBOX_SHA256}" ] || \
     die "AnyKernel3 arm64 BusyBox SHA-256 校验失败，请重新运行 ./patches/init.sh"
-[[ "${CI_TOOLCHAIN_TREE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "工具链安装树 SHA-256 格式错误"
-[ "$(tree_sha256 "${CI_TOOLCHAIN_DIR}")" = "${CI_TOOLCHAIN_TREE_SHA256}" ] || \
-    die "工具链安装树完整性校验失败，请重新运行 ./patches/init.sh"
+python3 "${HOST_WORKSPACE_DIR}/tools/stock_module_exports.py" check-input --workspace "${HOST_WORKSPACE_DIR}" || \
+    die "固定 OTA 清单预检失败"
 verify_android17_stock_system_dlkm_identity
 log_success "构建工具链安装树完整性校验通过"
 

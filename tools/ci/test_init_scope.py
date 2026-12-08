@@ -17,6 +17,7 @@ FIXED_PINS = {
     "BACKPORT_BUNDLE_SHA256": "2" * 64,
     "BACKPORT_BUNDLE_URL": "https://example.invalid/backports.tar.gz",
     "CI_TOOLCHAIN_BUNDLE_SHA256": "3" * 64,
+    "CI_TOOLCHAIN_PROVENANCE_SHA256": "4" * 64,
     "CI_TOOLCHAIN_BUNDLE_URL": "https://example.invalid/toolchain.tar.zst",
 }
 
@@ -29,13 +30,14 @@ def function(name):
 
 
 KERNEL_SOURCES = function("prepare_kernel_sources")
-BUNDLE_BODY = KERNEL_SOURCES[KERNEL_SOURCES.index('BACKPORT_BUNDLE_DIR="$(python3'):
-                             KERNEL_SOURCES.index('\n    verify_source_baseline\n')]
+bundle_start = KERNEL_SOURCES.index('BACKPORT_BUNDLE_DIR="$(python3')
+BUNDLE_BODY = KERNEL_SOURCES[bundle_start:KERNEL_SOURCES.index('\n', KERNEL_SOURCES.index('log_success "固定回移包', bundle_start))]
 FUNCTIONS = function("parse_init_args")
 PREAMBLE = r'''
 set -euo pipefail
 die() { printf '%s\n' "$1" >&2; exit 1; }
 log_step() { :; }
+cache_ready() { :; }
 log_success() { printf 'success|%s\n' "$1"; }
 python3() {
     printf 'helper|%s\n' "$*" >&2
@@ -108,7 +110,7 @@ printf 'preparation\n'
     def test_dependency_pins_reject_invalid_digests_before_preparation(self):
         pins = {**FIXED_PINS, "CI_TOOLCHAIN_TREE_SHA256": "e" * 64}
         for key in ("BACKPORT_BUNDLE_MANIFEST_SHA256", "BACKPORT_BUNDLE_SHA256",
-                    "CI_TOOLCHAIN_BUNDLE_SHA256", "CI_TOOLCHAIN_TREE_SHA256"):
+                    "CI_TOOLCHAIN_BUNDLE_SHA256", "CI_TOOLCHAIN_TREE_SHA256", "CI_TOOLCHAIN_PROVENANCE_SHA256"):
             for value in ("a" * 63, "g" * 64, "A" * 64):
                 with self.subTest(key=key, value=value):
                     result = self.validate_pins({**pins, key: value})
@@ -151,16 +153,11 @@ printf 'preparation\n'
 
     def toolchain_script(self, extra=""):
         definitions = "\n".join(function(name) for name in (
-            "parse_init_args", "verify_installed_toolchain",
-            "setup_toolchain",
+            "parse_init_args", "setup_toolchain",
         ))
         return PREAMBLE + definitions + r'''
 parse_init_args "$@"
 CI_TOOLCHAIN_DIR="$HOST_WORKSPACE_DIR/toolchain"
-CI_TOOLCHAIN_TREE_SHA256=expected-tree
-DL_DIR="$HOST_WORKSPACE_DIR/downloads"
-TREE_RESULT=expected-tree CI_TOOLCHAIN_BUNDLE_SHA256= CI_TOOLCHAIN_BUNDLE_URL=
-tree_sha256() { printf 'tree|%s\n' "$1" >&2; printf '%s\n' "$TREE_RESULT"; }
 verify_toolchain_identity() {
     printf 'identity\n'
     [ "${FAIL_IDENTITY:-0}" = 0 ] || die 'identity mismatch'
@@ -174,20 +171,19 @@ python3() {
 }
 ''' + extra + '\nsetup_toolchain\n'
 
-    def test_installed_toolchain_precedes_sources_assets_and_bundle(self):
+    def test_installed_toolchain_requires_helper_before_execution(self):
         (self.root / "toolchain").mkdir()
         result = self.run_script(self.toolchain_script("CI_TOOLCHAIN_BUNDLE_SHA256=fixed-pin"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("stock\n", result.stdout)
         self.assertIn("identity", result.stdout)
-        self.assertNotIn("helper|", result.stderr)
+        self.assertIn("prepare-toolchain --workspace", result.stderr)
         self.assertNotIn("official-sources", result.stdout)
 
-    def test_toolchain_cache_requires_tree_and_compiler_identity(self):
+    def test_toolchain_cache_requires_helper_and_compiler_identity(self):
         (self.root / "toolchain").mkdir()
         (self.root / "toolchain.project-tree-sha256").write_text("expected-tree\n")
-        for extra in ("TREE_RESULT=changed-tree", "FAIL_IDENTITY=1",
-                      "tree_sha256() { return 7; }"):
+        for extra in ("FAIL_HELPER=1", "FAIL_IDENTITY=1"):
             with self.subTest(extra=extra):
                 result = self.run_script(self.toolchain_script(extra))
                 self.assertNotEqual(result.returncode, 0)
@@ -197,13 +193,12 @@ python3() {
         result = self.run_script(self.toolchain_script("CI_TOOLCHAIN_BUNDLE_SHA256=fixed-pin"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("prepare-toolchain --workspace", result.stderr)
-        self.assertIn("tree|", result.stderr)
         self.assertIn("identity", result.stdout)
         self.assertNotIn("stock", result.stdout)
         self.assertNotIn("official-sources", result.stdout)
 
-    def test_toolchain_bundle_failure_wrong_path_or_tree_stops_install(self):
-        for extra in ("FAIL_HELPER=1", "HELPER_PATH=/wrong", "TREE_RESULT=changed-tree"):
+    def test_toolchain_bundle_failure_or_wrong_path_stops_execution(self):
+        for extra in ("FAIL_HELPER=1", "HELPER_PATH=/wrong"):
             with self.subTest(extra=extra):
                 # Each invocation starts with no installed tree.
                 installed = self.root / "toolchain"
@@ -264,7 +259,7 @@ prepare_build_dependencies
         result = self.run_script(script)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [
-            "shared|prepare_kernel_sources setup_toolchain",
+            "shared|prepare_kernel_sources prepare_verified_toolchain",
         ])
 
 

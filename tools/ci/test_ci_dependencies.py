@@ -301,7 +301,7 @@ class DependencyTests(unittest.TestCase):
                 self.assertFalse((self.root / 'work/cache/dependencies/escaped').exists())
                 self.assertEqual(list((self.root / 'work/cache/dependencies').iterdir()), [])
 
-    def test_toolchain_install_and_reuse_verify_real_tree(self):
+    def toolchain_fixture(self):
         for key in dependencies.TOOLCHAIN_KEYS:
             os.environ[key] = 'fixture'
         source = self.root / 'toolchain-package'
@@ -313,16 +313,82 @@ class DependencyTests(unittest.TestCase):
             'format': 1, 'kind': 'toolchain',
             'inputs': {key: os.environ[key] for key in dependencies.TOOLCHAIN_KEYS},
         }))
+        proof = source / 'provenance.json'
+        os.environ['CI_TOOLCHAIN_PROVENANCE_SHA256'] = dependencies.sha256(proof)
         archive = self.root / 'toolchain.tar.zst'
         fixture_archive(source, archive, zstd=True)
+        target = dependencies.toolchain_path(self.root)
+        return archive, proof, target, target.with_name(target.name + '.provenance.json')
+
+    def test_toolchain_install_and_reuse_verify_real_tree(self):
+        archive, original, installed, proof = self.toolchain_fixture()
         with mock.patch.object(dependencies, 'archive_file', return_value=archive) as fetch:
-            installed = dependencies.prepare_toolchain(self.root)
-            self.assertEqual(dependencies.tree_sha256(installed), digest)
+            self.assertEqual(dependencies.prepare_toolchain(self.root), installed)
+            self.assertEqual(original.read_bytes(), proof.read_bytes())
             self.assertEqual(dependencies.prepare_toolchain(self.root), installed)
             fetch.assert_called_once()
             (installed / 'bin/clang').write_text('changed compiler')
             with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
                 dependencies.prepare_toolchain(self.root)
+
+    def test_warm_and_cold_reject_same_changed_source_even_with_forged_receipt(self):
+        archive, original, installed, proof = self.toolchain_fixture()
+        with mock.patch.object(dependencies, 'archive_file', return_value=archive):
+            dependencies.prepare_toolchain(self.root)
+            os.environ['AOSP_CLANG_COMMIT'] = 'b' * 40
+            for root in (self.root, self.root / 'fresh'):
+                with self.assertRaisesRegex(ValueError, '工具链包来源身份不匹配'):
+                    dependencies.prepare_toolchain(root)
+            forged = json.loads(original.read_bytes())
+            forged['inputs']['AOSP_CLANG_COMMIT'] = os.environ['AOSP_CLANG_COMMIT']
+            proof.write_bytes(dependencies.json_bytes(forged))
+            with self.assertRaisesRegex(ValueError, '来源清单摘要不匹配'):
+                dependencies.prepare_toolchain(self.root)
+            original.write_bytes(proof.read_bytes())
+            fixture_archive(original.parent, archive, zstd=True)
+            with self.assertRaisesRegex(ValueError, '来源清单摘要不匹配'):
+                dependencies.prepare_toolchain(self.root / 'fresh')
+            self.assertFalse(dependencies.toolchain_path(self.root / 'fresh').exists())
+
+    def test_legacy_tree_needs_pinned_original_proof_and_no_symlink(self):
+        archive, original, installed, proof = self.toolchain_fixture()
+        with mock.patch.object(dependencies, 'archive_file', return_value=archive) as fetch:
+            dependencies.prepare_toolchain(self.root)
+            proof.unlink()
+            with self.assertRaisesRegex(ValueError, '从固定归档取出原始'):
+                dependencies.prepare_toolchain(self.root)
+            proof.symlink_to(original)
+            with self.assertRaisesRegex(ValueError, '缺少安全的工具链来源清单'):
+                dependencies.prepare_toolchain(self.root)
+            proof.unlink()
+            proof.write_bytes(original.read_bytes())
+            self.assertEqual(dependencies.prepare_toolchain(self.root), installed)
+            fetch.assert_called_once()
+
+    def test_build_check_never_installs_or_downloads(self):
+        archive, original, installed, proof = self.toolchain_fixture()
+        command = [sys.executable, '-B', str(Path(dependencies.__file__)), 'check-toolchain',
+                   '--workspace', str(self.root)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('工具链来源清单', result.stderr)
+        self.assertFalse(installed.parent.exists())
+        with mock.patch.object(dependencies, 'archive_file', return_value=archive):
+            dependencies.prepare_toolchain(self.root)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(installed))
+
+    def test_toolchain_cache_identity_tracks_exact_source_inputs_not_transport(self):
+        self.toolchain_fixture()
+        key = dependencies.toolchain_cache_key()
+        self.assertRegex(key, r'^luna-toolchain-v2-ubuntu24-x64-[0-9a-f]{64}$')
+        for field in (*dependencies.TOOLCHAIN_KEYS, 'CI_TOOLCHAIN_PROVENANCE_SHA256'):
+            with self.subTest(field=field), mock.patch.dict(os.environ, {field: 'e' * 64}):
+                self.assertNotEqual(dependencies.toolchain_cache_key(), key)
+        with mock.patch.dict(os.environ, {'CI_TOOLCHAIN_BUNDLE_URL': 'https://mirror.invalid/p',
+                                          'CI_TOOLCHAIN_BUNDLE_SHA256': 'c' * 64}):
+            self.assertEqual(dependencies.toolchain_cache_key(), key)
 
 
 if __name__ == '__main__':

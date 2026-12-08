@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -15,6 +16,11 @@ import zipfile
 
 
 PROJECT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT / 'tools'))
+from ci_dependencies import TOOLCHAIN_KEYS
+
+AK3_ARCHIVE = b"fixture archive\n"
+AK3_SHA = hashlib.sha256(AK3_ARCHIVE).hexdigest()
 COMMON_SOURCE = "sources/aosp_common_6.12.92_kmi6_2026-09"
 PHASES = ("init", "patch", "patch_external", "build")
 FIXED_PINS = {
@@ -41,6 +47,13 @@ class RunBuildTests(unittest.TestCase):
         shutil.copyfile(PROJECT / "tools/release_artifacts.py", self.root / "tools/release_artifacts.py")
         for name in ('ci_dependencies.py', 'tree_sha256.py'):
             shutil.copyfile(PROJECT / 'tools' / name, self.root / 'tools' / name)
+        (self.root / 'tools/stock_module_exports.py').write_text(
+            'import os, sys\nfrom pathlib import Path\n'
+            'assert sys.argv[1:] == ["check-input", "--workspace", str(Path.cwd())]\n'
+            'sys.exit(int(os.environ.get("MOCK_STOCK_INPUT_RC", "0")))\n')
+        archive = self.root / f'work/cache/downloads/ci-dependencies/{AK3_SHA}.tar'
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(AK3_ARCHIVE)
         image = self.root / "work/cache/downloads/ota/os4.0.6.0/system_dlkm.img"
         image.parent.mkdir(parents=True)
         image.write_bytes(b"public CI input fixture\n")
@@ -49,14 +62,17 @@ class RunBuildTests(unittest.TestCase):
 CI_TOOLCHAIN_TREE_SHA256 SM8850_C_ARCH SM8850_TUNE_CPU
 AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
 """.split()
-        pins = dict.fromkeys(keys, "fixture")
+        pins = dict.fromkeys((*keys, *TOOLCHAIN_KEYS), "fixture")
         pins.update({
             "AK3_TEMPLATE_URL": "https://example.invalid/ak3-template.tar.gz",
             "MAGISK_VERSION": "31.1",
             "MAGISK_APK_SHA256": "a" * 64,
             "AK3_ARM64_TOOLS_COMMIT": "b" * 40,
             "AK3_BUSYBOX_SHA256": "c" * 64,
-            "AK3_TEMPLATE_SHA256": "8" * 64,
+            "AK3_TEMPLATE_SHA256": AK3_SHA,
+            "KSU_MANAGER_COMMIT": "f" * 40,
+            "KSU_MANAGER_APK_NAME": "KernelSU_fixture_123-release.apk",
+            "CI_TOOLCHAIN_PROVENANCE_SHA256": "7" * 64,
             "AK3_TEMPLATE_TREE_SHA256": "9" * 64,
             "ANDROID17_STOCK_SYSTEM_DLKM_URL": "https://example.invalid/system_dlkm.img",
             "ANDROID17_STOCK_SYSTEM_DLKM_IMAGE": image.relative_to(self.root).as_posix(),
@@ -79,6 +95,10 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
                 f"if [[ ${{MOCK_FAIL_PHASE:-}} == {phase} ]]; then exit 7; fi\n"
                 f"if [[ ${{MOCK_TIMEOUT_PHASE:-}} == {phase} ]]; then exec sleep 10; fi\n"
             )
+        with (self.root / 'patches/init.sh').open('a') as stream:
+            stream.write('for name in ${MOCK_READY-common manager backports toolchain downloads}; do\n'
+                         '  : > "$LUNA_CI_CACHE_READY_DIR/$name"\ndone\n'
+                         'exit "${MOCK_COMPONENT_FAILURE:-0}"\n')
         binary = self.temp / "bin/ccache"
         binary.parent.mkdir()
         binary.write_text(
@@ -202,27 +222,33 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.assertNotIn("gc.auto=", config)
         self.assertIn("core.filemode=false", config)
 
-    def test_input_checks_do_not_require_image_until_after_init(self):
-        image = self.root / 'work/cache/downloads/ota/os4.0.6.0/system_dlkm.img'
-        original = image.read_bytes()
-        for content, message in ((None, '固定镜像缺失'), (b'short', '固定镜像大小'),
-                                 (b'x' * len(original), '固定镜像 SHA-256')):
-            with self.subTest(content=content):
-                if content is None:
-                    image.unlink()
-                else:
-                    image.write_bytes(content)
-                self.assert_success(self.run_step('check-input'))
-                self.assert_success(self.run_step('metadata'))
-                self.reset_phase_records()
-                result = self.run_step('init')
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stdout)
-                self.assertRegex(result.stdout, r'\[TIME\] verify-stock status=[1-9]')
-                self.assert_calls(['init'])
-                self.assertNotIn('[CACHE]', result.stdout)
-        image.write_bytes(original)
+    def test_repo_input_check_is_early_and_does_not_require_downloaded_image(self):
+        (self.root / 'work/cache/downloads/ota/os4.0.6.0/system_dlkm.img').unlink()
+        for step in ('check-input', 'metadata'):
+            self.assertEqual(self.run_step(step, MOCK_STOCK_INPUT_RC='6').returncode, 6)
+            self.assert_success(self.run_step(step))
+        self.assert_calls([])
+        result = self.run_step('init')  # 桩不访问镜像；编排不得额外再读一遍。
+        self.assert_success(result)
+        self.assertNotIn('verify-stock', result.stdout)
+
+    def test_failed_init_publishes_only_this_invocations_verified_cache_groups(self):
+        for ready in ('toolchain', 'common manager backports', 'common manager backports toolchain', ''):
+            with self.subTest(ready=ready):
+                output = self.temp / 'github.output'
+                output.write_text('')  # 每个 Actions 步骤拥有独立的输出文件。
+                result = self.run_step('init', MOCK_READY=ready, MOCK_COMPONENT_FAILURE='17')
+                self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+                self.assertEqual(self.read_assignments('github.output'),
+                                 {name + '_save': 'true' for name in ready.split()})
+
+    def test_unverified_template_archive_does_not_enter_download_cache(self):
+        archive = self.root / f'work/cache/downloads/ci-dependencies/{AK3_SHA}.tar'
+        archive.write_bytes(b'corrupt cached raw archive')
         self.assert_success(self.run_step('init'))
+        output = self.read_assignments('github.output')
+        self.assertNotIn('downloads_save', output)
+        self.assertEqual(output['toolchain_save'], 'true')
 
     def test_input_pins_fail_before_init_and_download_keys_bind_content(self):
         self.assert_success(self.run_step('metadata'))
@@ -255,22 +281,23 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         output = self.read_assignments("github.output")
         self.assertEqual({key: value for key, value in output.items() if key.endswith("_path")}, {
             "common_path": COMMON_SOURCE, "backports_path": backports, "toolchain_path": TOOLCHAIN_PATH,
+            "manager_path": "work/cache/ksu-manager/" + "f" * 40 + "/KernelSU_fixture_123-release.apk",
         })
         self.assertCountEqual(output['downloads_paths'].splitlines(), [
             'work/tools/magisk/v31.1/Magisk-v31.1.apk',
             'work/tools/anykernel3/' + 'b' * 40 + '/busybox-arm64',
-            'work/cache/downloads/ci-dependencies/' + '8' * 64 + '.tar',
+            'work/cache/downloads/ci-dependencies/' + AK3_SHA + '.tar',
             'work/cache/downloads/ota/os4.0.6.0/system_dlkm.img',
         ])
         self.assertEqual(output["backports_key"], "luna-backports-v1-ubuntu24-x64-" + "1" * 64)
-        self.assertEqual(output["toolchain_key"], "luna-toolchain-v1-ubuntu24-x64-" + "e" * 64)
+        self.assertRegex(output["toolchain_key"], r'^luna-toolchain-v2-ubuntu24-x64-[0-9a-f]{64}$')
         for name in SOURCE_CACHES:
             self.assertNotIn(name + "_key", output)
         result = self.run_step("init", **FIXED_PINS)
         self.assert_success(result)
         output = self.read_assignments("github.output")
         self.assertEqual(result.stdout.count("[CACHE]"), 3)
-        for name in ("common", "backports", "toolchain"):
+        for name in ("common", "backports", "toolchain", "downloads", "manager"):
             self.assertEqual(output[name + "_save"], "true")
         for name in SOURCE_CACHES:
             self.assertNotIn(name + "_save", output)

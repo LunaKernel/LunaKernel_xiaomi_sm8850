@@ -2,8 +2,12 @@
 """固定 OTA 模块的导出名/提供者；仅将与本次 vmlinux 的实际同名导出视为冲突。"""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
+import sys
+
+from release_artifacts import checked_path
 
 
 IMAGES = ('boot', 'vendor_boot', 'vendor_dlkm', 'system_dlkm')
@@ -61,6 +65,44 @@ def checked_owners(data, abi):
     return owners
 
 
+def check_input(root, pins):
+    """只读取 checkout 中的两份清单，不依赖下载、解包或内核编译。"""
+    abi = checked_path(root, pins['ANDROID17_STOCK_ABI_MANIFEST'])
+    manifest = abi.with_name('xiaomi17-android17-stock-module-exports.tsv')
+    if not abi.is_file() or not manifest.is_file() or manifest.is_symlink():
+        raise ValueError('缺少固定 OTA 模块清单或其导出清单')
+    data = abi.read_bytes()
+    if hashlib.sha256(data).hexdigest() != pins['ANDROID17_STOCK_ABI_SHA256']:
+        raise ValueError('Android 17 stock ABI 清单 SHA-256 不匹配')
+    text = data.decode('ascii')
+    lines = text.splitlines()
+    headers = [
+        '# Luna Kernel Xiaomi 17 Android 17 stock-common ABI evidence v5',
+        '# system_dlkm.img: bytes={ANDROID17_STOCK_SYSTEM_DLKM_SIZE} sha256:{ANDROID17_STOCK_SYSTEM_DLKM_SHA256}',
+        '# system_dlkm fingerprint: {ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT}',
+        '# system_dlkm unique release: {ANDROID17_STOCK_SYSTEM_DLKM_RELEASE}',
+        '# normalized stock modules.order: entries={ANDROID17_STOCK_MODULE_COUNT} sha256:{ANDROID17_STOCK_MODULES_ORDER_SHA256}; target module matrix is not frozen',
+    ]
+    for header in headers:
+        expected = header.format_map(pins)
+        if lines.count(expected) != 1:
+            raise ValueError('stock ABI 清单未唯一绑定: ' + expected)
+    row = re.compile(rf'0x[0-9a-f]{{8}}\t({SYMBOL})')
+    symbols = []
+    for line in lines:
+        if not line or line.startswith('#'):
+            continue
+        match = row.fullmatch(line)
+        if not match:
+            raise ValueError('stock ABI 清单行格式非法')
+        symbols.append(match[1])
+    if (not symbols or symbols != sorted(set(symbols)) or
+            str(len(symbols)) != pins['ANDROID17_STOCK_ABI_COUNT'] or
+            str(len(symbols)) != pins['ANDROID17_STOCK_ABI_TUPLE_COUNT']):
+        raise ValueError('stock ABI 清单数量或排序不匹配')
+    checked_owners(manifest.read_bytes(), text)
+
+
 def check_collisions(owners, symvers):
     # 调用方已验证五列表的格式和唯一性；模块对象不会随 Image 交付，不参与比较。
     collisions = []
@@ -81,6 +123,15 @@ def check_collisions(owners, symvers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ['check-input']:
+        parser.add_argument('--workspace', required=True, type=Path)
+        root = parser.parse_args(sys.argv[2:]).workspace
+        try:
+            check_input(root, os.environ)
+        except (OSError, ValueError, KeyError) as error:
+            parser.exit(1, f'[FAIL] 固定 OTA 清单预检失败: {error}\n')
+        print('[OK] 固定 OTA ABI、四分区绑定和模块导出清单预检通过')
+        return
     parser.add_argument('--manifest', required=True, type=Path)
     parser.add_argument('--abi', required=True, type=Path, help='已通过固定 SHA-256 校验的 stock ABI 清单')
     parser.add_argument('--symvers', required=True, type=Path, help='本次构建规范化的完整五列表')

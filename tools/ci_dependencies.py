@@ -295,23 +295,59 @@ def prepare_backports(root):
     return destination
 
 
+def toolchain_inputs():
+    return {key: os.environ[key] for key in TOOLCHAIN_KEYS}
+
+
+def toolchain_cache_key():
+    identity = {'inputs': toolchain_inputs(), 'provenance': digest_pin('CI_TOOLCHAIN_PROVENANCE_SHA256')}
+    return 'luna-toolchain-v2-ubuntu24-x64-' + hashlib.sha256(json_bytes(identity)).hexdigest()
+
+
+def check_toolchain_provenance(path):
+    # 工作区与缓存均不受信；只接受项目独立固定的生产端原始凭据，不接受本机生成的 receipt。
+    require(not path.is_symlink() and path.is_file(),
+            f'缺少安全的工具链来源清单；从固定归档取出原始 provenance.json 保存为 {path} 后重试')
+    with path.open('rb') as stream:
+        data = stream.read(65537)
+    require(len(data) <= 65536 and hashlib.sha256(data).hexdigest() == digest_pin('CI_TOOLCHAIN_PROVENANCE_SHA256'),
+            '工具链来源清单摘要不匹配')
+    provenance = json.loads(data)
+    require(provenance.get('format') == FORMAT and provenance.get('kind') == 'toolchain', '工具链包格式不匹配')
+    require(provenance.get('inputs') == toolchain_inputs(), '工具链包来源身份不匹配')
+
+
+def toolchain_proof_path(destination):
+    return destination.with_name(destination.name + '.provenance.json')
+
+
+def checked_toolchain(root):
+    destination = toolchain_path(root)
+    check_toolchain_provenance(toolchain_proof_path(destination))
+    require(destination.is_dir() and tree_sha256(destination) == digest_pin('CI_TOOLCHAIN_TREE_SHA256'),
+            '现有工具链内容与固定摘要不符，拒绝覆盖')
+    return destination
+
+
 def prepare_toolchain(root):
     destination = toolchain_path(root)
-    expected = digest_pin('CI_TOOLCHAIN_TREE_SHA256')
     if destination.exists():
-        require(not destination.is_symlink() and tree_sha256(destination) == expected,
-                '现有工具链内容与固定摘要不符，拒绝覆盖')
-        return destination
+        return checked_toolchain(root)
+    proof = toolchain_proof_path(destination)
+    if proof.exists() or proof.is_symlink():
+        check_toolchain_provenance(proof)
+    expected = digest_pin('CI_TOOLCHAIN_TREE_SHA256')
     archive = archive_file(root, 'CI_TOOLCHAIN_BUNDLE')
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.toolchain-', dir=destination.parent))
     try:
         extract_archive(archive, staging, zstd=True)
         require({path.name for path in staging.iterdir()} == {'payload', 'provenance.json'}, '工具链包成员错误')
-        provenance = json.loads((staging / 'provenance.json').read_bytes())
-        require(provenance.get('format') == FORMAT and provenance.get('kind') == 'toolchain', '工具链包格式不匹配')
-        require(provenance.get('inputs') == {key: os.environ[key] for key in TOOLCHAIN_KEYS}, '工具链包来源身份不匹配')
-        require(tree_sha256(staging / 'payload') == expected, '工具链包安装树摘要不匹配')
+        check_toolchain_provenance(staging / 'provenance.json')
+        require((staging / 'payload').is_dir() and not (staging / 'payload').is_symlink() and
+                tree_sha256(staging / 'payload') == expected, '工具链包安装树摘要不匹配')
+        # 凭据先就位；中断不会留下可以绕过来源校验的半套安装。
+        os.replace(staging / 'provenance.json', proof)
         os.rename(staging / 'payload', destination)
     finally:
         if staging.exists():
@@ -322,7 +358,8 @@ def prepare_toolchain(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('backports-check', 'prepare-backports', 'prepare-toolchain',
-                                            'check-input-pins', 'check-stock-image', 'ak3-check', 'prepare-inputs'))
+                                            'check-toolchain', 'toolchain-cache-key', 'check-input-pins', 'check-stock-image',
+                                            'ak3-check', 'prepare-inputs'))
     parser.add_argument('--workspace', required=True, type=Path)
     args = parser.parse_args()
     root = args.workspace.resolve()
@@ -330,6 +367,10 @@ def main():
         print(checked_backports(root))
     elif args.command == 'prepare-backports':
         print(prepare_backports(root))
+    elif args.command == 'check-toolchain':
+        print(checked_toolchain(root))
+    elif args.command == 'toolchain-cache-key':
+        print(toolchain_cache_key())
     elif args.command == 'prepare-toolchain':
         print(prepare_toolchain(root))
     elif args.command == 'check-input-pins':
