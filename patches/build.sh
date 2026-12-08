@@ -810,32 +810,57 @@ verify_lsm_slot_capacity() {
     log_success "LSM 槽位计数已由目标配置预处理证明: ${expanded}（BBG 1 槽，KernelSU 0 槽）"
 }
 
+verify_final_vmlinux_symbols() {
+    [[ "${ENABLE_KERNELSU}" == 1 || "${ENABLE_BBG}" == 1 || "${ENABLE_STAGE5_NETWORK}" == 1 ]] || return 0
+    local verdict
+    # 一次读取最终 ELF；读完整个管道才接受结论，不保留或归档 nm 输出。
+    verdict="$("${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | LC_ALL=C awk \
+        -v ksu="${ENABLE_KERNELSU}" -v bbg="${ENABLE_BBG}" -v bbr="${ENABLE_STAGE5_NETWORK}" '
+        BEGIN {
+            if (ksu == 1) {
+                need["kernelsu_init"] = "T"
+                need["disable_seccomp"] = need["ksu_seccomp_allow_cache"] = "Tt"
+                need["ksu_seccomp_clear_cache"] = need["seccomp_filter_release"] = "Tt"
+            }
+            if (bbg == 1) need["bbg_init"] = need["bbg_mark_untrusted_cred"] = "Tt"
+            if (bbr == 1) need["bbr_register"] = "Tt"
+        }
+        ksu == 1 && tolower($NF) ~ /open_redirect/ { forbidden = 1 }
+        NF >= 3 && $1 ~ /^[[:xdigit:]]+$/ && length($2) == 1 {
+            valid = 1
+            if (NF == 3 && $3 in need && index(need[$3], $2)) seen[$3] = 1
+        }
+        END {
+            if (!valid) print "vmlinux 没有有效的 llvm-nm 符号记录"
+            else if (forbidden) print "vmlinux 不得链接已关闭的 SUSFS OPEN_REDIRECT 实现"
+            else {
+                for (s in need) if (!(s in seen)) { print "vmlinux 缺少预期类型的链接符号: " s " (" need[s] ")"; exit }
+                print "OK"
+            }
+        }
+    ')" || die "无法从 vmlinux 完整提取 llvm-nm 符号"
+    [[ "${verdict}" == OK ]] || die "${verdict:-vmlinux 符号取证未返回结论}"
+}
+
 verify_kernelsu_build() {
     local cmd_file="${BUILD_DIR}/drivers/kernelsu/core/.init.o.cmd"
-    local runner="${BUILD_DIR}/drivers/kernelsu/preinit/runner.elf" runner_header
+    local runner="${BUILD_DIR}/drivers/kernelsu/preinit/runner.elf" runner_header runner_program
     [ -s "${BUILD_DIR}/drivers/kernelsu/built-in.a" ] || die "KernelSU built-in archive 缺失"
     [ -s "${cmd_file}" ] || die "KernelSU init 编译命令记录缺失"
     grep -F -- "-DKSU_VERSION=${KSU_VERSION_CODE}" "${cmd_file}" >/dev/null || die "KernelSU version code 未固定为 ${KSU_VERSION_CODE}"
-    "${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | grep -E '[[:space:]]T[[:space:]]+kernelsu_init$' >/dev/null || die "vmlinux 未链接 kernelsu_init"
     [ -s "${runner}" ] || die "KernelSU preinit runner 缺失，不能静默关闭新版能力"
-    runner_header="$("${CI_TOOLCHAIN_DIR}/bin/llvm-readelf" -h "${runner}")"
+    runner_header="$("${CI_TOOLCHAIN_DIR}/bin/llvm-readelf" -h "${runner}")" || die "llvm-readelf 无法读取 runner ELF 文件头"
     grep -Eq 'Machine:[[:space:]]+AArch64' <<< "${runner_header}" && \
         grep -Eq 'Type:[[:space:]]+EXEC' <<< "${runner_header}" || die "KernelSU preinit runner 不是 arm64 可执行文件"
-    if "${CI_TOOLCHAIN_DIR}/bin/llvm-readelf" -l "${runner}" | grep -Eq '[[:space:]](INTERP|DYNAMIC)[[:space:]]'; then
+    runner_program="$("${CI_TOOLCHAIN_DIR}/bin/llvm-readelf" -l "${runner}")" || die "llvm-readelf 无法读取 runner 程序头"
+    [[ "${runner_program}" =~ [[:space:]]LOAD[[:space:]]+0x[[:xdigit:]]+ ]] || die "runner 缺少有效的 LOAD 程序头"
+    if [[ "${runner_program}" =~ [[:space:]](INTERP|DYNAMIC)[[:space:]] ]]; then
         die "KernelSU preinit runner 不得依赖动态加载器或共享库"
     fi
     grep -Eq '[[:space:]]ksu_preinit_runner_start$' "${BUILD_DIR}/System.map" && \
         grep -Eq '[[:space:]]ksu_preinit_runner_end$' "${BUILD_DIR}/System.map" || die "vmlinux 未嵌入 preinit runner"
     [ -s "${BUILD_DIR}/kernel/seccomp.o" ] || die "内核 seccomp 对象缺失"
     [ -s "${BUILD_DIR}/drivers/kernelsu/infra/seccomp_cache.o" ] || die "KernelSU seccomp cache 对象缺失"
-    for symbol in disable_seccomp ksu_seccomp_allow_cache ksu_seccomp_clear_cache seccomp_filter_release; do
-        "${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | \
-            grep -E "[[:space:]][Tt][[:space:]]+${symbol}$" >/dev/null || die "vmlinux 未链接 seccomp 支持符号: ${symbol}"
-    done
-    if "${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | \
-        awk 'tolower($NF) ~ /open_redirect/ { found = 1 } END { exit(found ? 0 : 1) }'; then
-        die "vmlinux 不得链接已关闭的 SUSFS OPEN_REDIRECT 实现"
-    fi
     KSU_MANAGER_APK="$(python3 "${HOST_WORKSPACE_DIR}/tools/ksu_manager.py" check \
         --workspace "${HOST_WORKSPACE_DIR}" --ksu-dir "${KSU_DIR}" \
         --kernel-command "${BUILD_DIR}/drivers/kernelsu/manager/.apk_sign.o.cmd" \
@@ -845,14 +870,9 @@ verify_kernelsu_build() {
 }
 
 verify_bbg_build() {
-    local object
+    local object exported
 
     [ -s "${BUILD_DIR}/security/baseband-guard/built-in.a" ] || die "Baseband Guard built-in archive 缺失"
-    "${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | \
-        grep -E '[[:space:]][Tt][[:space:]]+bbg_init$' >/dev/null || die "vmlinux 未链接 bbg_init"
-    "${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | \
-        grep -E '[[:space:]][Tt][[:space:]]+bbg_mark_untrusted_cred$' >/dev/null || \
-        die "vmlinux 未链接 Baseband Guard 凭据标记"
     for object in \
         drivers/kernelsu/policy/app_profile.o \
         drivers/kernelsu/selinux/selinux.o; do
@@ -861,21 +881,19 @@ verify_bbg_build() {
             grep -E '[[:space:]]U[[:space:]]+bbg_mark_untrusted_cred$' >/dev/null || \
             die "KernelSU 对 Baseband Guard 凭据标记的调用缺失: ${object}"
     done
-    if awk '$2 == "bbg_mark_untrusted_cred" { found = 1 } END { exit(found ? 0 : 1) }' \
-        "${BUILD_DIR}/Module.symvers"; then
-        die "Baseband Guard 内部凭据标记不得成为 KMI 导出"
-    fi
+    exported="$(awk -F '\t' '
+        NF != 5 { bad = 1 }
+        $2 == "bbg_mark_untrusted_cred" { found = 1 }
+        END { if (NR && !bad) print found ? "present" : "absent" }
+    ' "${BUILD_DIR}/Module.symvers")" || die "无法读取 Module.symvers 检查 BBG 导出"
+    case "${exported}" in
+        absent) ;;
+        present) die "Baseband Guard 内部凭据标记不得成为 KMI 导出" ;;
+        *) die "Module.symvers 缺少有效导出记录，无法检查 BBG 导出" ;;
+    esac
     strings "${BUILD_DIR}/arch/arm64/boot/Image" | grep -F "${BBG_COMMIT:0:8}" >/dev/null || \
         die "Image 未包含固定 Baseband Guard 版本"
     log_success "Baseband Guard built-in、内部凭据标记与版本 ${BBG_COMMIT:0:8} 检查通过"
-}
-
-verify_stage5_selected_build() {
-    if [ "${ENABLE_STAGE5_NETWORK}" = "1" ]; then
-        "${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | \
-            grep -E '[[:space:]][Tt][[:space:]]+bbr_register$' >/dev/null || die "vmlinux 未链接 BBR v1"
-    fi
-    log_success "阶段 5 网络与 namespace 功能链接检查通过"
 }
 
 require_config_enabled() {
@@ -1932,9 +1950,9 @@ audit_compare "modules.order.count" "${STAGE_MODULE_COUNT}" "${MODULE_COUNT}"
 audit_compare "modules.order.sha256" "${STAGE_MODULES_ORDER_SHA256}" "${MODULES_ORDER_SHA256}"
 log_success "全量模块通过 modpost (${MODULE_COUNT} 个)，仅链接 ${MODULE_SAMPLE_PATH}，vermagic 后缀与固定 OTA 一致"
 
+verify_final_vmlinux_symbols
 [ "${ENABLE_KERNELSU}" != "1" ] || verify_kernelsu_build
 [ "${ENABLE_BBG}" != "1" ] || verify_bbg_build
-verify_stage5_selected_build
 
 EMBEDDED_CONFIG_FILE="${AUDIT_DIR}/image.config.current"
 EMBEDDED_CONFIG_LOG="${AUDIT_DIR}/image-config-extract.stderr"
