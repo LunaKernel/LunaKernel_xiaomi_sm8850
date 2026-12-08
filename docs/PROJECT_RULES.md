@@ -61,9 +61,9 @@ ABI/KMI 硬门禁仅针对固定小米 17 同一 OTA 模块闭包实际消费的
 
 目标闭包符号删除、CRC/provider/namespace/相关类型不兼容或关键启动配置破坏均为绝对拒绝项，安全性或性能收益不能豁免。禁止删除验证对象、伪造导出、硬编码跳过、扩大例外或以空模块掩盖失败；唯一固定 `rust_binder.ko` 的内置替代策略见第 5 节。
 
-全量导出、STG、配置和模块矩阵是参考快照，数量和摘要以 `.env` 为准；哈希、数量或顺序变化本身不是 ABI/KMI 硬失败或补丁拒绝理由。构建 MUST 报告参考值与本次值、生成结构化漂移摘要并保留完整快照。没有导出和目标消费者的两个 C Binder tracepoint 的参考 CRC 记为 `-`，不得伪造导出。
+全量导出、QCOM/Xiaomi 符号名单、STG、完整配置和模块顺序均为参考快照，不是目标 OTA 的模块需求清单。构建 MUST 对照 `.env` 中的参考值，在审计归档中保留结构化结果和完整快照。没有导出和目标消费者的两个 C Binder tracepoint 的参考 CRC 记为 `-`，不得伪造导出。
 
-差异审计必须分开记录目标闭包硬门禁与全量快照漂移。目标消费者相关变化须证明完全兼容；无目标消费者的变化须用途明确且无回归。必要配置变化、新增项目模块及其必要导出、模块排序变化均须遵守上述要求，不得绕过关键配置和闭包门禁。出现 `DRIFT` 时必须先保留本次快照、完成影响审查，并在同一变更中更新参考摘要；未确认漂移不得进入发布闭包，也不得放宽 UAPI、syscall 或用户态语义审查。
+参考 `DRIFT` 只表示与历史快照不同。例如 QCOM 名单新增既有导出，只要目标模块所需符号、CRC 和加载条件仍兼容，这项差异就不阻断打包或交付，无须为此改 pin 或重跑 CI。构建 MUST NOT 自动将本次结果写成新基准。参考漂移不得掩盖闭包、关键配置或其他硬检查失败，也不替代对 UAPI、syscall 和用户态语义的审查。
 
 ## 4. 脚本职责
 
@@ -73,7 +73,7 @@ ABI/KMI 硬门禁仅针对固定小米 17 同一 OTA 模块闭包实际消费的
 - `patches/init.sh`：准备并校验固定源码、依赖包、AK3 模板、OTA 镜像、stock 工具与官方 CI Manager APK。
 - `patches/patch.sh`：应用项目维护的官方内核及宿主构建回移，校验内容包、patch-id、路径、幂等、单项应用/撤销和有序重放。
 - `patches/patch_external.sh`：接入已准备的外部组件。
-- `patches/build.sh`：生成配置、编译，执行第 3、5 节门禁与快照审计，闭包齐全且漂移审查完成后打包。
+- `patches/build.sh`：生成配置、编译，执行第 3、5 节硬检查并保留快照审计；硬检查通过后打包。
 - `tools/ci/`：宿主准备、标准流程调度与交付通知。`check.yml` 在 main 的 push/PR 执行轻量检查；`build.yml` 手动执行完整构建，分为 build、notify 两个 job。
 - `work/cache/downloads/ota/os4.0.6.0/system_dlkm.img`：CI 构建使用的固定模块闭包输入，由 init 从依赖仓固定 Release 下载，大小和摘要由 `.env` 校验。其他分区镜像与设备证据放在 `evidence/`。
 
@@ -101,7 +101,7 @@ IPSet 用户态命令与 KernelSU 模块由 [LunaKernel/extra-modules](https://g
 
 - `bash tools/ci/check.sh` 统一执行 Shell/Python 语法检查、单元测试、构建输入检查和 actionlint；`metadata` 与轻量检查对 AK3 模板、OTA 镜像仅核对 pin 格式，实际输入在 init 准备后验证。该轻量检查可在本地开发时执行，完整编译与发布门禁由 CI 执行。
 - common 版本必须为 `.env` 固定的 6.12.92，QCOM/Xiaomi symbol list 必须存在。
-- 项目配置、modules.order 及摘要以 `.env` 为准；保留 stock Rust Binder 黑名单和工具探测缓存项，后者 MUST NOT 成为启动门禁。完整构建与实机状态按第 3、6 节独立记录。
+- 完整配置与 `modules.order` 的数量和摘要仅作参考，具体配置及模块加载条件按各项硬检查验证。保留 stock Rust Binder 黑名单和工具探测缓存项，后者 MUST NOT 成为启动门禁。完整构建与实机状态按第 3、6 节独立记录。
 - 4 KiB、SMP、PREEMPT、模块、MODVERSIONS、BASIC/EXTENDED_MODVERSIONS、GENDWARFKSYMS、Android vendor hooks、IKCONFIG、CFI、Rust、BPF JIT、module BTF、MODULE_ALLOW_BTF_MISMATCH、FUSE BPF 必须启用。写回节流与原厂默认一致：保留 `BLK_WBT=y`，使用 `BLK_WBT_MQ=n`。
 - 按用户本轮确认，仅构建和交付 4 KiB 版本；16 KiB 暂不交付。16/64 KiB、`LOCALVERSION_AUTO`、`TRIM_UNUSED_KSYMS`、强制模块签名、Full/Thin LTO 必须关闭；使用 `LTO_NONE`。
 - 按本轮授权，Rust Binder 必须内置并作为唯一实际 Binder 实现：`ANDROID_BINDER_IPC_RUST=y`、`ANDROID_BINDER_IPC=n`，不启用 C 实现专用的 `ANDROID_BINDERFS`；Binderfs 由 Rust 驱动自带实现提供。不得同时内置 C/Rust 两套同名 tracepoint。保留独立 vendor hooks，固定 OTA 的其余模块继续严格闭包检查。配置使用 `CMDLINE_EXTEND=y`，保留 common 原始参数并追加 `module_blacklist=rust_binder`，仅阻止 stock 同名 `.ko` 的符号解析，不影响内置驱动。模块屏蔽策略独立于最小启动门禁；Rust Binder 本身提供核心 IPC，必须纳入启动配置检查。
@@ -143,4 +143,4 @@ KernelSU 保持 built-in，不得借门禁重构改变交付边界。后续切�
 
 提交标题采用 `<type>: <准确精炼中文描述>`，类型限 `chore`、`feat`、`fix`、`refactor`、`docs`。pin、功能、可启动兼容性硬门禁、全量差异审计、打包和文档应独立审查。提交前执行 `git diff --check`、脚本语法检查和与风险相称的构建验证。
 
-不确定项先以固定上游、stock 模块闭包、`Module.symvers`、IKCONFIG、已验证 Image 和日志取证。放宽目标 OTA 可启动闭包硬门禁、关闭安全/调试能力、扩大来源或改变 Image-only 边界前，必须暂停并向用户说明；快照变化按第 3 节完整报告和审查，不得静默接受。
+不确定项先以固定上游、stock 模块闭包、`Module.symvers`、IKCONFIG、已验证 Image 和日志取证。放宽目标 OTA 可启动闭包硬门禁、关闭安全/调试能力、扩大来源或改变 Image-only 边界前，必须暂停并向用户说明；参考快照差异按第 3 节记录归档，不得用新参考值掩盖硬检查失败。

@@ -215,6 +215,10 @@ summary() {
     {
         printf '### Luna CI 构建\n\n- 提交：`%s`\n- 构建：`%s`\n' "${GITHUB_SHA:-unknown}" "${LUNA_BUILD_ID:-未生成}"
         printf -- '- 构建检查：`%s`；产物上传：`%s`\n' "${CI_COMPILE_RESULT:-未运行}" "${CI_UPLOAD_RESULT:-未运行}"
+        if [[ -n "${LUNA_BUILD_ID:-}" && -f "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv" ]]; then
+            awk -F '\t' '$1 == "DRIFT" { printf "- 参考差异（非阻断）：`%s`：`%s` → `%s`\n", $2, $3, $4 }' \
+                "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv"
+        fi
         printf -- '- ccache 恢复键：`%s`\n' "${CI_CCACHE_HIT:-未恢复}"
         printf -- '- 依赖精确命中：小型下载=%s，Manager=%s，common=%s，backports=%s，工具链=%s\n' \
             "${CI_DOWNLOADS_HIT:-false}" "${CI_MANAGER_HIT:-false}" \

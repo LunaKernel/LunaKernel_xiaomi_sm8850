@@ -567,6 +567,15 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         for name, data in files.items():
             self.assertEqual((restored / name).read_bytes(), data)
 
+    def test_summary_reports_reference_drift_without_failing(self):
+        build_id = 'luna-xiaomi17-g12345678-20261208-1233'
+        report = self.root / 'work/audit' / build_id / 'snapshot/summary.tsv'
+        report.parent.mkdir(parents=True)
+        report.write_text('DRIFT\tvendor-kmi.full.count\t4769\t4771\n')
+        self.assert_success(self.run_step('summary', LUNA_BUILD_ID=build_id))
+        self.assertIn('参考差异（非阻断）：`vendor-kmi.full.count`：`4769` → `4771`',
+                      (self.temp / 'summary.md').read_text())
+
     def test_summary_without_destination_is_optional(self):
         self.assert_success(self.run_step("summary", GITHUB_STEP_SUMMARY=""))
 

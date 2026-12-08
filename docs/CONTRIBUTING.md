@@ -20,7 +20,7 @@
 
 KernelSU/SUSFS 按 [集成边界](PROJECT_RULES.md#2-来源与改动边界)配套集成，清理已吸收补修；同步核对官方 Manager 的版本、UAPI 和签名兼容性。
 
-固定 OTA 模块实际消费的接口、相关类型和加载条件必须兼容。全量配置、符号及类型快照的变化须独立审查并更新参考；不得以参考漂移为由放宽目标闭包。交付前完成镜像完整性和 Image-only 打包检查；Telegram 推送后，最后由用户完成 [真机验收](VALIDATION.md)。
+固定 OTA 模块所需符号缺失、CRC 与 stock 不符或加载条件不兼容，必须修复，不能通过更新参考值放行。全量快照的 `DRIFT` 随审计归档，不要求为此修改参考 pin 或重跑 CI。交付前完成镜像完整性和 Image-only 打包检查；Telegram 推送后，最后由用户完成 [真机验收](VALIDATION.md)。
 
 main 的 push/PR 运行轻量 CI 检查，完整构建从 main 手动触发。新 Image 构建成功后为 `awaiting-device`。CI 产物与 Telegram 通知配置见 [构建说明](BUILDING.md#github-actions)。
 

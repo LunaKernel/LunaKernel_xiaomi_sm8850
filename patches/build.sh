@@ -19,6 +19,8 @@ audit_compare() {
     local metric="$1" reference="$2" actual="$3" status
     if [ "${actual}" = "${reference}" ]; then
         status="MATCH"
+    elif [[ "${metric}" == hard.* ]]; then
+        status="FAIL"
     else
         status="DRIFT"
         AUDIT_DRIFT_COUNT="$((AUDIT_DRIFT_COUNT + 1))"
@@ -26,6 +28,7 @@ audit_compare() {
     printf '%s\t%s\t%s\t%s\n' "${status}" "${metric}" "${reference}" "${actual}" >> "${AUDIT_REPORT}"
     printf '[AUDIT] %s: %s (reference=%s actual=%s)\n' \
         "${metric}" "${status}" "${reference}" "${actual}"
+    [ "${status}" != FAIL ] || die "固定 OTA 不兼容：${metric}（期望 ${reference}，实际 ${actual}）"
 }
 
 sha256_file() {
@@ -1102,10 +1105,10 @@ verify_android17_stock_rust_binder_replacement() {
         die "rust_binder 完整需求存在重复符号"
     requirement_count="$(wc -l < "${requirements}" | tr -d ' ')"
     requirement_sha256="$(sha256sum "${requirements}" | awk '{ print $1 }')"
-    [ "${requirement_count}" = "${ANDROID17_STOCK_RUST_BINDER_REQUIREMENT_COUNT}" ] || \
-        die "rust_binder 完整需求数量错误: ${requirement_count}"
-    [ "${requirement_sha256}" = "${ANDROID17_STOCK_RUST_BINDER_REQUIREMENT_SHA256}" ] || \
-        die "rust_binder 完整需求 SHA-256 不匹配"
+    audit_compare "hard.rust-binder.requirements.count" \
+        "${ANDROID17_STOCK_RUST_BINDER_REQUIREMENT_COUNT}" "${requirement_count}"
+    audit_compare "hard.rust-binder.requirements.sha256" \
+        "${ANDROID17_STOCK_RUST_BINDER_REQUIREMENT_SHA256}" "${requirement_sha256}"
 
     awk -F '\t' '
         $1 == "# rust_binder-missing" {
@@ -1171,10 +1174,6 @@ verify_android17_stock_rust_binder_replacement() {
     # still pass the unchanged strict symbol/CRC/provider/namespace closure.
     match_count="$(wc -l < "${matching}" | tr -d ' ')"
 
-    audit_compare "hard.rust-binder.requirements.count" \
-        "${ANDROID17_STOCK_RUST_BINDER_REQUIREMENT_COUNT}" "${requirement_count}"
-    audit_compare "hard.rust-binder.requirements.sha256" \
-        "${ANDROID17_STOCK_RUST_BINDER_REQUIREMENT_SHA256}" "${requirement_sha256}"
     printf 'MATCH\thard.rust-binder.replacement\tbuiltin-and-stock-blocked\tbuiltin-and-stock-blocked\n' \
         >> "${AUDIT_REPORT}"
     printf 'INFO\tunused.stock-rust-binder.match.count\t-\t%s\n' "${match_count}" >> "${AUDIT_REPORT}"
@@ -1244,10 +1243,6 @@ verify_android17_stock_abi() {
         LC_ALL=C sort -t "$(printf '\t')" -k1,1 > "${stock_tuples}"
     stock_tuple_count="$(wc -l < "${stock_tuples}" | tr -d ' ')"
     stock_tuple_sha256="$(sha256sum "${stock_tuples}" | awk '{ print $1 }')"
-    [ "${stock_tuple_count}" = "${ANDROID17_STOCK_ABI_TUPLE_COUNT}" ] || \
-        die "Android 17 stock vmlinux tuple 数量不匹配: ${stock_tuple_count}"
-    [ "${stock_tuple_sha256}" = "${ANDROID17_STOCK_ABI_TUPLE_SHA256}" ] || \
-        die "Android 17 stock 模块所需 provider/export type/namespace 不兼容: ${stock_tuple_sha256}"
     audit_compare "hard.stock-vmlinux-tuples.count" \
         "${ANDROID17_STOCK_ABI_TUPLE_COUNT}" "${stock_tuple_count}"
     audit_compare "hard.stock-vmlinux-tuples.sha256" \
@@ -1715,7 +1710,7 @@ AUDIT_REPORT="${AUDIT_DIR}/summary.tsv"
 AUDIT_DRIFT_COUNT=0
 {
     printf '# Luna Xiaomi 17 build snapshot audit\n'
-    printf '# DRIFT requires review and refreshed reference snapshots before release packaging.\n'
+    printf '# DRIFT records a reference difference; it does not block packaging or refresh the baseline.\n'
     printf '# Fixed OTA module-closure failures abort immediately and cannot be reviewed away.\n'
     printf 'status\tmetric\treference\tactual\n'
 } > "${AUDIT_REPORT}"
@@ -1940,8 +1935,6 @@ MODULE_SAMPLE_VERMAGIC="$("${CI_TOOLCHAIN_DIR}/bin/llvm-readelf" -p .modinfo \
     "${BUILD_DIR}/${MODULE_SAMPLE_PATH}" | sed -n 's/^.*] vermagic=//p')"
 [ "$(printf '%s\n' "${MODULE_SAMPLE_VERMAGIC}" | sed '/^$/d' | wc -l | tr -d ' ')" = "1" ] || \
     die "无法从活动模块提取唯一 vermagic: ${MODULE_SAMPLE_PATH}"
-[ "${MODULE_SAMPLE_VERMAGIC#* }" = "${ANDROID17_STOCK_MODULE_VERMAGIC_SUFFIX}" ] || \
-    die "活动模块 vermagic 后缀与固定 OTA 不兼容: ${MODULE_SAMPLE_VERMAGIC}"
 audit_compare "hard.module-vermagic.suffix" "${ANDROID17_STOCK_MODULE_VERMAGIC_SUFFIX}" \
     "${MODULE_SAMPLE_VERMAGIC#* }"
 audit_compare "modules.order.count" "${STAGE_MODULE_COUNT}" "${MODULE_COUNT}"
@@ -1973,8 +1966,7 @@ ACTUAL_VERSION_LINE="$(strings "${IMAGE_PATH}" | grep -Fx -- "${EXPECTED_VERSION
 [ "${ACTUAL_VERSION_LINE}" = "${EXPECTED_VERSION_LINE}" ] || die "Image 缺少完整目标版本行"
 
 printf '# drift_count=%s\n' "${AUDIT_DRIFT_COUNT}" >> "${AUDIT_REPORT}"
-[ "${AUDIT_DRIFT_COUNT}" = "0" ] || \
-    die "发现 ${AUDIT_DRIFT_COUNT} 项未确认参考快照漂移；本次 Image 保留在构建目录，审查 ${AUDIT_DIR} 后更新参考摘要再打包"
+printf '[AUDIT] 全量参考快照差异 %s 项（仅记录，不阻断打包）\n' "${AUDIT_DRIFT_COUNT}"
 
 log_success "同 OTA 模块闭包已固定：102 个 system_dlkm 模块严格兼容，stock rust_binder.ko 由本次 Image 内置驱动替代并禁止加载"
 

@@ -36,7 +36,7 @@ CI 按初始化、内核回移、外部组件接入、编译与审计的顺序�
 
 完整流程使用 GitHub 托管 `ubuntu-24.04`，分为 build、notify 两个 job：
 
-- **build**：`tools/ci/prepare_runner.sh` 准备宿主，先检查空间，仅在不足时按固定白名单逐项清理无关 SDK，达到 50 GiB 即停止。先用 runner 现有 apt 索引安装依赖，失败才刷新索引并重试，安装后再次检查空间。宿主 `.deb` 缓存按本轮 APT 安装计划的文件名、大小和 SHA-256 精确匹配；恢复后逐包校验再交给 APT，缺失或无效的包由 APT 正常下载，不缓存索引、配置或安装状态；`tools/ci/run_build.sh` 通过 `metadata`、`init`、`compile`、`export`、`summary` 子命令调度现有流程。init 与 compile 共用 330 分钟预算，源码、工具、目标 OTA、配置、ABI/STG 和交付门禁全部保留。
+- **build**：`tools/ci/prepare_runner.sh` 准备宿主，先检查空间，仅在不足时按固定白名单逐项清理无关 SDK，达到 50 GiB 即停止。先用 runner 现有 apt 索引安装依赖，失败才刷新索引并重试，安装后再次检查空间。宿主 `.deb` 缓存按本轮 APT 安装计划的文件名、大小和 SHA-256 精确匹配；恢复后逐包校验再交给 APT，缺失或无效的包由 APT 正常下载，不缓存索引、配置或安装状态；`tools/ci/run_build.sh` 通过 `metadata`、`init`、`compile`、`export`、`summary` 子命令调度现有流程。init 与 compile 共用 330 分钟预算，源码与工具身份、目标 OTA 闭包、关键配置和交付检查仍是硬门禁；全量 ABI/STG 等快照独立归档。
 - **缓存**：5 GiB ccache、小型固定下载、官方 Manager APK、干净 common 源码、回移内容目录和工具链安装树。回移和工具链只缓存已解包内容，不重复缓存原始归档。依赖 key 绑定内容身份与缓存格式，init 验证成功后、patch 前保存。common 缓存要求工作树完全干净；ccache 使用 `compiler_check=content`，优先精确恢复已成功编译的同提交缓存，未命中时按工具链等编译输入的公共前缀回退；只在成功编译且未命中精确缓存时保存。实际编译命中统计同时写入日志和任务摘要。
 - **交付**：校验本次构建记录后，仅上传 AK3 ZIP、官方 Manager APK 与 `delivery.json`（提交、构建身份和两件附件的 SHA-256）作为交付 artifact。审计 ZIP 独立留存，不进入通知附件；两种 artifact 均保留 30 天。新产物状态为 `awaiting-device`。
 - **notify**：`tools/ci/notify_telegram.py` 使用仓库 Actions secrets `TG_BOT_TOKEN`、`CHAT_ID`，发送已校验的内核 ZIP 和官方 Manager APK，附件说明包含 `SHA256` 与 `Build`。通知失败时，可在 artifact 有效期内单独重跑 notify，复用同次构建产物。
@@ -53,7 +53,7 @@ C 使用固定 `-march` 和 `-mtune=oryon-1`；Rust 使用 `target-cpu=generic`�
 
 Binder 仅使用内置 Rust 实现及其 Binderfs，关闭 C Binder；`module_blacklist=rust_binder` 拒绝 ROM 同名旧模块。构建通过配置、`modules.builtin`、`modules.order`、`System.map` 和命令行证明替代关系；保留旧模块完整需求审计，其余 stock 模块严格检查 ABI/KMI。
 
-实际模块闭包与全量参考快照分开检查：目标依赖的符号、CRC、provider、导出类型、namespace 和相关类型不兼容时拒绝发布；参考漂移须保留快照、完成审查并更新摘要。完整门禁见 [项目协作约束](PROJECT_RULES.md)。
+固定 OTA 模块所需符号缺失、CRC 与该模块的期望不符，或 provider、导出类型、namespace、vermagic 等加载条件不满足时拒绝发布。Actions 任务摘要列出参考 `DRIFT` 的指标、参考值与本次值，审计 ZIP 保留全量快照与 `summary.tsv`。单独出现参考差异不阻断打包或通知，不自动更新参考值。完整门禁见 [项目协作约束](PROJECT_RULES.md#3-小米-17-可启动兼容性硬门禁)。
 
 AutoFDO 使用 common 自带的 `gki/aarch64/afdo/kernel.afdo`，校验摘要、Git blob 和 LLVM 可读性，实际 C/Rust 命令必须带 sample-use。固定 `-sample-profile-even-flow-distribution=false` 使用 Profi 官方单路径增广，规避均匀分流 DAG 搜索的异常耗时；保留最小费用流与 MIR profile loader。profile 来自 Pixel 工作负载，该参数影响权重推断和代码布局。
 
