@@ -2,6 +2,11 @@ name: Build Luna Kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      manager_delivery_artifact_id:
+        description: '可选：用于恢复固定官方 Manager 的本仓历史 delivery artifact ID'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -12,6 +17,9 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: read
+      actions: read
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -73,6 +81,12 @@ jobs:
         with:
           path: ${{ steps.meta.outputs.manager_path }}
           key: ${{ steps.meta.outputs.manager_key }}
+      - name: Recover pinned Manager from a specific prior delivery
+        if: inputs.manager_delivery_artifact_id != '' && steps.manager.outputs.cache-hit != 'true'
+        env:
+          MANAGER_DELIVERY_ARTIFACT_ID: ${{ inputs.manager_delivery_artifact_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci/recover_manager.sh
       - name: Restore clean common source
         id: common
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

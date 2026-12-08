@@ -296,7 +296,54 @@ def download_apk(directory, pins):
     return target
 
 
-def prepare(workspace, cached, pins, minimum_sdk):
+MAX_DELIVERY_BYTES = 256 * 1024 * 1024
+MAX_MANAGER_BYTES = 128 * 1024 * 1024
+
+
+class DeliveryReader(io.BufferedReader):
+    # ZipFile reads the whole central directory before infolist() can check its length.
+    def read(self, size=-1):
+        if size < 0:
+            size = os.fstat(self.fileno()).st_size - self.tell()
+        require(0 <= size <= 1024 * 1024, 'oversized delivery ZIP metadata or read')
+        return super().read(size)
+
+
+def delivery_apk(archive, directory, pins):
+    require(archive.is_file() and not any(p.is_symlink() for p in (archive, *archive.parents)),
+            'missing or unsafe delivery ZIP')
+    require(0 < archive.stat().st_size <= MAX_DELIVERY_BYTES, 'delivery ZIP size out of bounds')
+    with DeliveryReader(io.FileIO(archive, 'r')) as raw, zipfile.ZipFile(raw) as bundle:
+        members = bundle.infolist()
+        names = {item.filename for item in members}
+        require(len(members) == len(names) == 3 and {pins['APK_NAME'], 'delivery.json'} <= names and
+                any(re.fullmatch(r'luna-xiaomi17-g[0-9a-f]{8}-[0-9]{8}\.zip', name) for name in names),
+                'unexpected delivery ZIP members')
+        for item in members:
+            require(item.orig_filename == item.filename and not item.is_dir() and not item.flag_bits & 1 and
+                    stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG), 'unsafe delivery ZIP member')
+        item = bundle.getinfo(pins['APK_NAME'])
+        require(item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                'unsupported delivery Manager compression')
+        require(0 < item.file_size <= MAX_MANAGER_BYTES, 'delivery Manager size out of bounds')
+        target = directory / pins['APK_NAME']
+        with bundle.open(item) as source, target.open('xb') as stream:
+            shutil.copyfileobj(source, stream, length=64 * 1024)
+        require(target.stat().st_size == item.file_size, 'truncated delivery Manager')
+    return target
+
+
+def prepare(workspace, cached, pins, minimum_sdk, delivery_zip=None):
+    if delivery_zip is not None:
+        # A delivery is only a transport for the APK bytes, never a source of identity or pins.
+        safe_directory(cached.parent, workspace)
+        with tempfile.TemporaryDirectory(prefix='.import-', dir=cached.parent) as directory:
+            candidate = delivery_apk(delivery_zip, pathlib.Path(directory), pins)
+            verify_apk(candidate, pins, minimum_sdk)
+            if not (cached.exists() or cached.is_symlink()):
+                candidate.chmod(0o644)
+                os.link(candidate, cached)
+        return  # main() verifies the actual cached file, even if it existed before the import.
     if cached.exists() or cached.is_symlink():
         return
     safe_directory(cached.parent, workspace)
@@ -329,9 +376,12 @@ def main():
     parser.add_argument('command', choices=('prepare', 'check'))
     parser.add_argument('--workspace', required=True, type=pathlib.Path)
     parser.add_argument('--ksu-dir', required=True, type=pathlib.Path)
+    parser.add_argument('--delivery-zip', type=pathlib.Path,
+                        help='prepare only: import the pinned APK from one exact previously downloaded delivery ZIP')
     parser.add_argument('--kernel-command', type=pathlib.Path)
     parser.add_argument('--audit', type=pathlib.Path)
     args = parser.parse_args()
+    require(args.command == 'prepare' or args.delivery_zip is None, '--delivery-zip is only valid for prepare')
     workspace = args.workspace.resolve(strict=True)
     repo = args.ksu_dir if args.ksu_dir.is_absolute() else workspace / args.ksu_dir
     pins = pins_from_environment()
@@ -342,7 +392,8 @@ def main():
         if path.is_relative_to(workspace):
             require(not path.is_symlink(), 'symlink in Manager cache path: ' + str(path))
     if args.command == 'prepare':
-        prepare(workspace, cached, pins, minimum_sdk)
+        selected = args.delivery_zip or os.environ.get('LUNA_MANAGER_DELIVERY_ZIP')
+        prepare(workspace, cached, pins, minimum_sdk, pathlib.Path(selected) if selected else None)
     verify_apk(cached, pins, minimum_sdk)
     if args.kernel_command:
         verify_kernel_command(args.kernel_command, pins)
