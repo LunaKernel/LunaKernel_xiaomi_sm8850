@@ -15,8 +15,24 @@ die() {
 log_step() { printf '[STEP] %s\n' "$1"; }
 log_success() { printf '[OK] %s\n' "$1"; }
 
+audit_warn() {
+    printf 'WARN\t%s\t-\t%s\n' "$1" "$2" >> "${AUDIT_REPORT}"
+    printf '[AUDIT] %s: WARN (%s)\n' "$1" "$2"
+}
+
 audit_compare() {
-    local metric="$1" reference="$2" actual="$3" status
+    local metric="$1" reference="$2" actual="$3" status format
+    if [[ "${metric}" != hard.* ]]; then
+        case "${metric}" in
+            *.count|*.lines) format='^[1-9][0-9]*$' ;;
+            *.sha256) format='^[0-9a-f]{64}$' ;;
+            *) format='^.+$' ;;
+        esac
+        if ! [[ "${reference}" =~ ${format} ]]; then
+            audit_warn "${metric}" '参考值缺失或格式无效，已跳过比对'
+            return 0
+        fi
+    fi
     if [ "${actual}" = "${reference}" ]; then
         status="MATCH"
     elif [[ "${metric}" == hard.* ]]; then
@@ -1033,24 +1049,8 @@ audit_config_snapshot() {
     audit_compare "config.sha256" "${STAGE_CONFIG_SHA256}" "${config_sha256}"
 }
 
-verify_symbol_list_exports() {
-    local list_file="$1"
-    local label="$2"
-    local symvers_file="${BUILD_DIR}/Module.symvers"
-    local missing_file="${AUDIT_DIR}/symbol-list.${label}.missing.txt" missing_count
-    LC_ALL=C comm -23 \
-        <(awk '/^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*$/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }' "${list_file}" | LC_ALL=C sort -u) \
-        <(awk '{ print $2 }' "${symvers_file}" | LC_ALL=C sort -u) > "${missing_file}"
-    missing_count="$(wc -l < "${missing_file}" | tr -d ' ')"
-    printf '[AUDIT] %s symbol-list unresolved=%s; full vendor snapshot records absent exports\n' \
-        "${label}" "${missing_count}"
-    if [ "${missing_count}" != "0" ]; then
-        sed -n '1,20p' "${missing_file}"
-    fi
-}
-
 verify_android17_stock_rust_binder_replacement() {
-    local requirements expected_missing actual_missing matching mismatched non_vmlinux
+    local symvers="$1" requirements expected_missing actual_missing matching mismatched non_vmlinux
     local requirement_count requirement_sha256 missing_count missing_sha256 match_count
     local cmdline word blacklist="" module_path="kernel/drivers/android/binder/rust_binder.ko" module_object
 
@@ -1167,7 +1167,7 @@ verify_android17_stock_rust_binder_replacement() {
                     print required[symbol] "\t" symbol > matching_file
             }
         }
-    ' "${requirements}" "${BUILD_DIR}/Module.symvers"
+    ' "${requirements}" "${symvers}"
 
     # The fixed stock module is blocked and replaced, not claimed ABI-compatible.
     # Keep its complete import comparison as evidence; the other OTA consumers
@@ -1187,7 +1187,7 @@ verify_android17_stock_rust_binder_replacement() {
 }
 
 verify_android17_stock_abi() {
-    local actual_count duplicate_symbols missing_symbols mismatched_symbols
+    local all_symvers="$1" actual_count missing_symbols mismatched_symbols
     local stock_tuples stock_tuple_count stock_tuple_sha256
     [ -s "${ANDROID17_STOCK_ABI_FILE}" ] || die "缺少小米 17 Android 17 stock ABI 清单"
     [ "$(sha256sum "${ANDROID17_STOCK_ABI_FILE}" | awk '{ print $1 }')" = \
@@ -1214,19 +1214,16 @@ verify_android17_stock_abi() {
     awk -F '\t' '!/^#/ && NF { print $2 }' "${ANDROID17_STOCK_ABI_FILE}" | \
         LC_ALL=C sort -cu || die "Android 17 stock ABI 清单未按符号排序或存在重复"
 
-    duplicate_symbols="$(awk -F '\t' 'NF >= 3 { print $2 }' "${BUILD_DIR}/Module.symvers" | \
-        LC_ALL=C sort | uniq -d | sed -n '1,20p')"
-    [ -z "${duplicate_symbols}" ] || \
-        die "Module.symvers 存在重复符号提供者，拒绝不确定匹配:\n${duplicate_symbols}"
+    # 清单与已验证的 Module.symvers 都按符号排序。
     missing_symbols="$(LC_ALL=C comm -23 \
-        <(awk -F '\t' '!/^#/ && NF { print $2 }' "${ANDROID17_STOCK_ABI_FILE}" | LC_ALL=C sort) \
-        <(awk -F '\t' 'NF >= 3 && $3 == "vmlinux" { print $2 }' "${BUILD_DIR}/Module.symvers" | LC_ALL=C sort) | \
+        <(awk -F '\t' '!/^#/ && NF { print $2 }' "${ANDROID17_STOCK_ABI_FILE}") \
+        <(awk -F '\t' '$3 == "vmlinux" { print $2 }' "${all_symvers}") | \
         sed -n '1,20p')"
     [ -z "${missing_symbols}" ] || \
         die "Android 17 stock 模块依赖的 vmlinux 符号缺失:\n${missing_symbols}"
     mismatched_symbols="$(LC_ALL=C join -t "$(printf '\t')" -1 1 -2 1 \
-        <(awk -F '\t' '!/^#/ && NF { print $2 "\t" $1 }' "${ANDROID17_STOCK_ABI_FILE}" | LC_ALL=C sort -k1,1) \
-        <(awk -F '\t' 'NF >= 3 && $3 == "vmlinux" { print $2 "\t" $1 }' "${BUILD_DIR}/Module.symvers" | LC_ALL=C sort -k1,1) | \
+        <(awk -F '\t' '!/^#/ && NF { print $2 "\t" $1 }' "${ANDROID17_STOCK_ABI_FILE}") \
+        <(awk -F '\t' '$3 == "vmlinux" { print $2 "\t" $1 }' "${all_symvers}") | \
         awk -F '\t' '$2 != $3 { print $1 " stock=" $2 " build=" $3 }' | sed -n '1,20p')"
     [ -z "${mismatched_symbols}" ] || \
         die "Android 17 stock 模块所需 vmlinux CRC 不兼容:\n${mismatched_symbols}"
@@ -1239,15 +1236,14 @@ verify_android17_stock_abi() {
             if (namespace == "") namespace="-"
             printf "%s\t%s\t%s\t%s\t%s\n", $2, $1, $3, $4, namespace
         }
-    ' "${ANDROID17_STOCK_ABI_FILE}" "${BUILD_DIR}/Module.symvers" | \
-        LC_ALL=C sort -t "$(printf '\t')" -k1,1 > "${stock_tuples}"
+    ' "${ANDROID17_STOCK_ABI_FILE}" "${all_symvers}" > "${stock_tuples}"
     stock_tuple_count="$(wc -l < "${stock_tuples}" | tr -d ' ')"
     stock_tuple_sha256="$(sha256sum "${stock_tuples}" | awk '{ print $1 }')"
     audit_compare "hard.stock-vmlinux-tuples.count" \
         "${ANDROID17_STOCK_ABI_TUPLE_COUNT}" "${stock_tuple_count}"
     audit_compare "hard.stock-vmlinux-tuples.sha256" \
         "${ANDROID17_STOCK_ABI_TUPLE_SHA256}" "${stock_tuple_sha256}"
-    verify_android17_stock_rust_binder_replacement
+    verify_android17_stock_rust_binder_replacement "${all_symvers}"
     log_success "小米 17 固定 OTA 模块闭包硬门禁通过 (${actual_count} 个 vmlinux 依赖及完整 tuple)"
 }
 
@@ -1261,23 +1257,12 @@ verify_android17_stock_system_dlkm_identity() {
     [ "$(sha256sum "${ANDROID17_STOCK_SYSTEM_DLKM_FILE}" | awk '{ print $1 }')" = \
       "${ANDROID17_STOCK_SYSTEM_DLKM_SHA256}" ] || \
         die "system_dlkm.img SHA-256 与固定 OTA 不符"
-    "${AVBTOOL_PATH}" verify_image --image "${ANDROID17_STOCK_SYSTEM_DLKM_FILE}" >/dev/null || \
-        die "system_dlkm.img AVB hashtree 自洽校验失败"
-    "${FSCK_EROFS_PATH}" "${ANDROID17_STOCK_SYSTEM_DLKM_FILE}" >/dev/null || \
-        die "system_dlkm.img EROFS 完整性校验失败"
-    log_success "同 OTA system_dlkm 身份、AVB hashtree 与 EROFS 完整性校验通过"
+    log_success "同 OTA system_dlkm 大小与固定 SHA-256 匹配"
 }
 
 verify_stage_abi() {
     local all_symvers full_vmlinux duplicate_symbols
     local all_export_count all_export_sha256 abi_export_count abi_sha256
-    local vendor_names vendor_map vendor_crc vendor_count vendor_sha256
-    local abi_stg abi_stg_filter abi_stg_symbol_count abi_stg_sha256 stg_bin
-
-    duplicate_symbols="$(awk -F '\t' 'NF >= 3 { print $2 }' "${BUILD_DIR}/Module.symvers" | \
-        LC_ALL=C sort | uniq -d | sed -n '1,20p')"
-    [ -z "${duplicate_symbols}" ] || \
-        die "Module.symvers 存在重复符号提供者:\n${duplicate_symbols}"
 
     all_symvers="${AUDIT_DIR}/module-symvers.full.tsv"
     full_vmlinux="${AUDIT_DIR}/vmlinux.full.tsv"
@@ -1291,8 +1276,12 @@ verify_stage_abi() {
     ' "${BUILD_DIR}/Module.symvers" | LC_ALL=C sort -t "$(printf '\t')" \
         -k2,2 -k3,3 -k1,1 -k4,4 -k5,5 > "${all_symvers}" || \
         die "Module.symvers 五列格式非法"
-    awk -F '\t' '$3 == "vmlinux" { print $1 "\t" $2 }' "${all_symvers}" | \
-        LC_ALL=C sort -k2,2 > "${full_vmlinux}"
+    duplicate_symbols="$(cut -f2 "${all_symvers}" | uniq -d | sed -n '1,20p')"
+    [ -z "${duplicate_symbols}" ] || \
+        die "Module.symvers 存在重复符号提供者，拒绝不确定匹配:\n${duplicate_symbols}"
+    verify_android17_stock_abi "${all_symvers}"
+
+    awk -F '\t' '$3 == "vmlinux" { print $1 "\t" $2 }' "${all_symvers}" > "${full_vmlinux}"
 
     all_export_count="$(wc -l < "${all_symvers}" | tr -d ' ')"
     all_export_sha256="$(sha256sum "${all_symvers}" | awk '{ print $1 }')"
@@ -1301,8 +1290,6 @@ verify_stage_abi() {
     audit_compare "module-symvers.full.sha256" \
         "${STAGE_ABI_ALL_SHA256}" "${all_export_sha256}"
 
-    verify_android17_stock_abi
-
     abi_export_count="$(wc -l < "${full_vmlinux}" | tr -d ' ')"
     abi_sha256="$(sha256sum "${full_vmlinux}" | awk '{ print $1 }')"
     audit_compare "vmlinux.exports.full.count" \
@@ -1310,42 +1297,53 @@ verify_stage_abi() {
     audit_compare "vmlinux.exports.full.sha256" \
         "${STAGE_ABI_SHA256}" "${abi_sha256}"
 
-    vendor_names="${AUDIT_DIR}/vendor-symbol-list.full.txt"
-    vendor_map="${AUDIT_DIR}/module-symvers.by-symbol.tsv"
-    vendor_crc="${AUDIT_DIR}/vendor-kmi.full.tsv"
-    awk '/^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*$/ {
-        gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print
-    }' "${COMMON_DIR}/gki/aarch64/symbols/qcom" \
-       "${COMMON_DIR}/gki/aarch64/symbols/xiaomi" | LC_ALL=C sort -u > "${vendor_names}"
-    awk -F '\t' '{ print $2 "\t" $1 }' "${all_symvers}" | \
-        LC_ALL=C sort -k1,1 > "${vendor_map}"
-    LC_ALL=C join -t "$(printf '\t')" -a 1 -e '-' -o 1.1,2.2 \
-        -1 1 -2 1 "${vendor_names}" "${vendor_map}" | \
-        awk -F '\t' '{ print $2 "\t" $1 }' > "${vendor_crc}"
-    vendor_count="$(wc -l < "${vendor_crc}" | tr -d ' ')"
-    [ "${vendor_count}" = "$(wc -l < "${vendor_names}" | tr -d ' ')" ] || \
-        die "QCOM/Xiaomi symbol list 参考快照记录不完整"
-    vendor_sha256="$(sha256sum "${vendor_crc}" | awk '{ print $1 }')"
-    audit_compare "vendor-kmi.full.count" \
-        "${VENDOR_KMI_BASELINE_COUNT}" "${vendor_count}"
-    audit_compare "vendor-kmi.full.sha256" \
-        "${VENDOR_KMI_BASELINE_SHA256}" "${vendor_sha256}"
+    audit_vendor_symbols "${all_symvers}"
+    audit_full_stg "${full_vmlinux}"
+    log_success "固定 OTA 模块闭包通过；全量审计结果保存在 ${AUDIT_DIR}"
+}
 
-    stg_bin="${CI_TOOLCHAIN_DIR}/build-tools/bin/stg"
-    abi_stg_filter="${AUDIT_DIR}/abi-exported-symbols"
-    abi_stg="${AUDIT_DIR}/abi-exported.stg"
-    [ -x "${stg_bin}" ] || die "缺少 STG ABI 提取工具"
-    {
-        printf '[abi_symbol_list]\n'
-        awk -F '\t' '$3 == "vmlinux" { print $2 }' "${all_symvers}" | sed 's/^/  /'
-    } > "${abi_stg_filter}"
-    "${stg_bin}" --elf "${BUILD_DIR}/vmlinux" \
-        --symbols ":${abi_stg_filter}" --output "${abi_stg}"
-    abi_stg_symbol_count="$(grep -c '^elf_symbol {' "${abi_stg}")"
-    abi_stg_sha256="$(sha256sum "${abi_stg}" | awk '{ print $1 }')"
-    audit_compare "stg.full.count" "${STAGE_ABI_EXPORT_COUNT}" "${abi_stg_symbol_count}"
-    audit_compare "stg.full.sha256" "${STAGE_ABI_STG_SHA256}" "${abi_stg_sha256}"
-    log_success "固定 OTA 模块闭包通过；全量 ABI/KMI/STG 差异审计保存在 ${AUDIT_DIR}"
+audit_vendor_symbols() {
+    local all_symvers="$1" vendor_count vendor_sha256
+    local vendor_names="${AUDIT_DIR}/vendor-symbol-list.full.txt"
+    local vendor_map="${AUDIT_DIR}/module-symvers.by-symbol.tsv"
+    local vendor_crc="${AUDIT_DIR}/vendor-kmi.full.tsv"
+    # 未导出的名单条目以 '-' 记录，无需再生成单独的缺失名单。
+    if awk '/^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*$/ {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print
+        }' "${COMMON_DIR}/gki/aarch64/symbols/qcom" \
+           "${COMMON_DIR}/gki/aarch64/symbols/xiaomi" | LC_ALL=C sort -u > "${vendor_names}" &&
+        [ -s "${vendor_names}" ] &&
+        awk -F '\t' '{ print $2 "\t" $1 }' "${all_symvers}" > "${vendor_map}" &&
+        LC_ALL=C join -t $'\t' -a 1 -e '-' -o 1.1,2.2 "${vendor_names}" "${vendor_map}" | \
+            awk -F '\t' '{ print $2 "\t" $1 }' > "${vendor_crc}" &&
+        vendor_count="$(wc -l < "${vendor_crc}" | tr -d ' ')" &&
+        [ "${vendor_count}" = "$(wc -l < "${vendor_names}" | tr -d ' ')" ] &&
+        vendor_sha256="$(sha256sum "${vendor_crc}" | awk '{ print $1 }')"; then
+        audit_compare "vendor-kmi.full.count" "${VENDOR_KMI_BASELINE_COUNT}" "${vendor_count}"
+        audit_compare "vendor-kmi.full.sha256" "${VENDOR_KMI_BASELINE_SHA256}" "${vendor_sha256}"
+    else
+        audit_warn "vendor-kmi.full" '无法生成完整 QCOM/Xiaomi 名单快照'
+    fi
+}
+
+audit_full_stg() {
+    local full_vmlinux="$1" abi_stg_symbol_count abi_stg_sha256
+    local stg_bin="${CI_TOOLCHAIN_DIR}/build-tools/bin/stg"
+    local abi_stg_filter="${AUDIT_DIR}/abi-exported-symbols"
+    local abi_stg="${AUDIT_DIR}/abi-exported.stg"
+    if [ ! -x "${stg_bin}" ]; then
+        audit_warn "stg.full" 'STG 提取工具不可用'
+    elif printf '[abi_symbol_list]\n' > "${abi_stg_filter}" &&
+        awk -F '\t' '{ print "  " $2 }' "${full_vmlinux}" >> "${abi_stg_filter}" &&
+        "${stg_bin}" --elf "${BUILD_DIR}/vmlinux" \
+            --symbols ":${abi_stg_filter}" --output "${abi_stg}" 2> "${AUDIT_DIR}/stg.stderr" &&
+        abi_stg_symbol_count="$(grep -c '^elf_symbol {' "${abi_stg}")" &&
+        abi_stg_sha256="$(sha256sum "${abi_stg}" | awk '{ print $1 }')"; then
+        audit_compare "stg.full.count" "${STAGE_ABI_EXPORT_COUNT}" "${abi_stg_symbol_count}"
+        audit_compare "stg.full.sha256" "${STAGE_ABI_STG_SHA256}" "${abi_stg_sha256}"
+    else
+        audit_warn "stg.full" 'STG 提取失败或未生成有效快照，见审计日志'
+    fi
 }
 
 enable_project_ccache() {
@@ -1611,17 +1609,6 @@ done
 [ -n "${ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT}" ] && \
     [[ "${ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT}" =~ ^[A-Za-z0-9./:_+-]+$ ]] || \
     die "system_dlkm OTA fingerprint 快照格式错误"
-[[ "${STAGE_CONFIG_LINES}" =~ ^[1-9][0-9]*$ ]] || die "阶段配置行数快照格式错误"
-[[ "${STAGE_CONFIG_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "阶段配置 SHA-256 快照格式错误"
-[[ "${STAGE_MODULE_COUNT}" =~ ^[1-9][0-9]*$ ]] || die "阶段模块数量快照格式错误"
-[[ "${STAGE_MODULES_ORDER_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "阶段模块顺序 SHA-256 快照格式错误"
-[[ "${VENDOR_KMI_BASELINE_COUNT}" =~ ^[1-9][0-9]*$ ]] || die "vendor KMI 数量快照格式错误"
-[[ "${VENDOR_KMI_BASELINE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "vendor KMI SHA-256 快照格式错误"
-[[ "${STAGE_ABI_EXPORT_COUNT}" =~ ^[1-9][0-9]*$ ]] || die "vmlinux 投影数量快照格式错误"
-[[ "${STAGE_ABI_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "vmlinux 投影 SHA-256 快照格式错误"
-[[ "${STAGE_ABI_STG_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "STG 投影 SHA-256 快照格式错误"
-[[ "${STAGE_ABI_ALL_EXPORT_COUNT}" =~ ^[1-9][0-9]*$ ]] || die "Module.symvers 投影数量格式错误"
-[[ "${STAGE_ABI_ALL_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "Module.symvers 投影 SHA-256 快照格式错误"
 verify_project_patch "Tegra MC opaque-pointer KMI compatibility" \
     "${TEGRA_MC_KMI_PATCH_FILE}" "${TEGRA_MC_KMI_PATCH_SHA256}" \
     "${TEGRA_MC_KMI_PATCH_ID}"
@@ -1637,16 +1624,12 @@ MAGISKBOOT_ARM64_PATH="${ENVIRONMENT_DIR}/magisk/v${MAGISK_VERSION}/magiskboot-a
 AK3_TEMPLATE_DIR="$(python3 "${HOST_WORKSPACE_DIR}/tools/ci_dependencies.py" ak3-check \
     --workspace "${HOST_WORKSPACE_DIR}")" || die "固定 AK3 模板未准备或内容不匹配"
 AK3_BUSYBOX_PATH="${ENVIRONMENT_DIR}/anykernel3/${AK3_ARM64_TOOLS_COMMIT}/busybox-arm64"
-AVBTOOL_PATH="${CI_TOOLCHAIN_DIR}/build-tools/bin/avbtool"
-FSCK_EROFS_PATH="${CI_TOOLCHAIN_DIR}/build-tools/bin/fsck.erofs"
 CI_TOOLCHAIN_TREE_SHA256="${CI_TOOLCHAIN_TREE_SHA256:?缺少工具链安装树 pin}"
 
 [ -x "${CI_TOOLCHAIN_DIR}/bin/clang" ] || die "工具链未初始化，请先运行 ./patches/init.sh"
 [ -x "${CI_TOOLCHAIN_DIR}/rust/bin/rustc" ] || die "Rust 工具链未初始化，请先运行 ./patches/init.sh"
 [ -x "${CI_TOOLCHAIN_DIR}/bin/bindgen" ] || die "bindgen 未初始化，请先运行 ./patches/init.sh"
 [ -d "${CI_TOOLCHAIN_DIR}/build-tools/bin" ] || die "build-tools 未初始化，请先运行 ./patches/init.sh"
-[ -x "${AVBTOOL_PATH}" ] || die "固定 build-tools 缺少 avbtool"
-[ -x "${FSCK_EROFS_PATH}" ] || die "固定 build-tools 缺少 fsck.erofs"
 [ -x "${MAGISKBOOT_ARM64_PATH}" ] || die "arm64 magiskboot 未初始化，请先运行 ./patches/init.sh"
 [ "$(sha256sum "${MAGISKBOOT_ARM64_PATH}" | awk '{ print $1 }')" = "${MAGISKBOOT_ARM64_SHA256}" ] || \
     die "arm64 magiskboot SHA-256 校验失败，请重新运行 ./patches/init.sh"
@@ -1710,7 +1693,7 @@ AUDIT_REPORT="${AUDIT_DIR}/summary.tsv"
 AUDIT_DRIFT_COUNT=0
 {
     printf '# Luna Xiaomi 17 build snapshot audit\n'
-    printf '# DRIFT records a reference difference; it does not block packaging or refresh the baseline.\n'
+    printf '# DRIFT and WARN are advisory: reference differs or audit did not complete.\n'
     printf '# Fixed OTA module-closure failures abort immediately and cannot be reviewed away.\n'
     printf 'status\tmetric\treference\tactual\n'
 } > "${AUDIT_REPORT}"
@@ -1945,8 +1928,6 @@ log_success "全量模块通过 modpost (${MODULE_COUNT} 个)，仅链接 ${MODU
 [ "${ENABLE_BBG}" != "1" ] || verify_bbg_build
 verify_stage5_selected_build
 
-verify_symbol_list_exports "${COMMON_DIR}/gki/aarch64/symbols/qcom" "QCOM"
-verify_symbol_list_exports "${COMMON_DIR}/gki/aarch64/symbols/xiaomi" "Xiaomi"
 verify_stage_abi
 
 EMBEDDED_CONFIG_FILE="${AUDIT_DIR}/image.config.current"

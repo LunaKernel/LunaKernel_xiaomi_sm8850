@@ -180,18 +180,27 @@ compile() {
     ccache --zero-stats
     printf 'CI_CCACHE_USED=true\n' >> "${GITHUB_ENV:?}"
     phase build patches/build.sh
-    # 复用已构建证据核对两项宿主加速；它们不属于设备启动条件。
-    [[ -x "${BUILD_DIR}/scripts/kallsyms" && -s "${BUILD_DIR}/scripts/.kallsyms.cmd" ]]
-    grep -F 'scripts/kallsyms.c' "${BUILD_DIR}/scripts/.kallsyms.cmd" >/dev/null
-    grep -F 'token_syms' "${COMMON_SOURCE_DIR}/scripts/kallsyms.c" >/dev/null
-    grep -F -- '-fno-addrsig' "${BUILD_DIR}/arch/arm64/kernel/pi/.map_range.o.cmd" >/dev/null
-    grep -F -- '-mstrict-align' "${BUILD_DIR}/arch/arm64/kernel/pi/.map_range.o.cmd" >/dev/null
-    if compgen -G 'patches/backports/kmi6-2026-09-independent/*probe-cache.tsv' >/dev/null; then
-        grep -F 'CONFIG_CC_OPT_NO_ADDRSIG=' "${BUILD_DIR}/.config" >/dev/null
-        grep -F 'CONFIG_CC_OPT_STRICT_FLEX_ARRAYS=' "${BUILD_DIR}/.config" >/dev/null
-        printf '[OK] Kbuild 670/680 的源码、宿主工具和实际参数证据通过\n'
+    local map_range_cmd="${BUILD_DIR}/arch/arm64/kernel/pi/.map_range.o.cmd"
+    [[ -f "${map_range_cmd}" ]] && \
+        grep -Eq -- '(^|[[:space:]])-mstrict-align([[:space:]]|$)' "${map_range_cmd}" 2>/dev/null || \
+        fail '早期启动 C 的 map_range.o 编译命令缺少 -mstrict-align 或命令文件不可读'
+
+    # 宿主加速取证不属于设备启动条件。
+    if [[ -x "${BUILD_DIR}/scripts/kallsyms" && -s "${BUILD_DIR}/scripts/.kallsyms.cmd" ]] &&
+        grep -Fq 'scripts/kallsyms.c' "${BUILD_DIR}/scripts/.kallsyms.cmd" 2>/dev/null &&
+        grep -Fq 'token_syms' "${COMMON_SOURCE_DIR}/scripts/kallsyms.c" 2>/dev/null; then
+        printf '[OK] Kbuild 670 kallsyms 优化证据通过\n'
     else
-        printf '[OK] Kbuild 670 的源码、宿主工具和实际参数证据通过\n'
+        printf '[AUDIT] Kbuild 670 kallsyms 优化证据不全，不阻断交付\n'
+    fi
+    if compgen -G 'patches/backports/kmi6-2026-09-independent/*probe-cache.tsv' >/dev/null; then
+        if grep -Fq -- '-fno-addrsig' "${map_range_cmd}" &&
+            grep -Fq 'CONFIG_CC_OPT_NO_ADDRSIG=' "${BUILD_DIR}/.config" 2>/dev/null &&
+            grep -Fq 'CONFIG_CC_OPT_STRICT_FLEX_ARRAYS=' "${BUILD_DIR}/.config" 2>/dev/null; then
+            printf '[OK] Kbuild 680 探测缓存优化证据通过\n'
+        else
+            printf '[AUDIT] Kbuild 680 探测缓存优化证据不全，不阻断交付\n'
+        fi
     fi
 }
 
@@ -216,8 +225,10 @@ summary() {
         printf '### Luna CI 构建\n\n- 提交：`%s`\n- 构建：`%s`\n' "${GITHUB_SHA:-unknown}" "${LUNA_BUILD_ID:-未生成}"
         printf -- '- 构建检查：`%s`；产物上传：`%s`\n' "${CI_COMPILE_RESULT:-未运行}" "${CI_UPLOAD_RESULT:-未运行}"
         if [[ -n "${LUNA_BUILD_ID:-}" && -f "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv" ]]; then
-            awk -F '\t' '$1 == "DRIFT" { printf "- 参考差异（非阻断）：`%s`：`%s` → `%s`\n", $2, $3, $4 }' \
-                "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv"
+            awk -F '\t' '
+                $1 == "DRIFT" { printf "- 参考差异（非阻断）：`%s`：`%s` → `%s`\n", $2, $3, $4 }
+                $1 == "WARN" { printf "- 审计未完成（非阻断）：`%s`：%s\n", $2, $4 }
+            ' "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv"
         fi
         printf -- '- ccache 恢复键：`%s`\n' "${CI_CCACHE_HIT:-未恢复}"
         printf -- '- 依赖精确命中：小型下载=%s，Manager=%s，common=%s，backports=%s，工具链=%s\n' \

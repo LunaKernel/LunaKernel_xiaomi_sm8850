@@ -16,7 +16,7 @@
 | [patch](../patches/patch.sh) → [patch_external](../patches/patch_external.sh) | 在固定 common 上应用官方回移，再接入已准备的外部组件。 |
 | [build](../patches/build.sh) | 生成配置、编译 4 KiB Image，核对目标模块、关键配置和交付件，归档审计并打包。 |
 
-常规 CI 使用固定 stock 清单，不需整包 OTA。仅重建清单时准备**同一 OTA** 的 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm` 镜像，并向[提取工具](../tools/extract_xiaomi17_android17_stock_common_kmi.py)的 `--common-repo` 传入 AOSP 历史仓库。镜像不进刷机包。
+常规 CI 比对 `system_dlkm.img` 的固定摘要及清单绑定，不需整包 OTA。重建清单时用**同一 OTA** 的 `boot`、`vendor_boot`、`vendor_dlkm`、`system_dlkm` 镜像；[提取工具](../tools/extract_xiaomi17_android17_stock_common_kmi.py)校验 `dlkm` 的 AVB 哈希树并提取 EROFS，`--avbtool` 可指定工具路径，`--common-repo` 指向 AOSP 历史仓库。镜像不进刷机包。
 
 ## 编译策略
 
@@ -28,4 +28,4 @@
 
 从该次 Actions 运行下载 `luna-delivery-<run_id>-<attempt>`：内含**只替换 Image 的 AK3 ZIP、配套官方 Manager APK 和 `delivery.json`**。清单记录提交、构建身份和附件摘要；需要独立 Image 时从 AK3 ZIP 提取。审计 ZIP 单独下载，两类产物均保留 30 天。runner 对应目录为 `kernel_out/<build_id>/` 和 `work/audit/<build_id>/`。
 
-固定 OTA 所需符号缺失、CRC 不符或加载条件不兼容会阻断打包；全量快照 `DRIFT` 单独记录在任务摘要和审计包的 `summary.tsv`，不要求改 pin 或重跑。Manager 缺失时恢复同摘要官方 APK 或重新审查 pin，不以本地编译件替代。构建通过仍为 `awaiting-device`；实机状态见[验证记录](VALIDATION.md)，完整边界见[项目约束](PROJECT_RULES.md)。
+固定 OTA 的目标闭包不兼容会阻断打包。参考 `DRIFT` 或审计 `WARN` 记录在任务摘要和审计包的 `summary.tsv`，不要求改 pin 或重跑；宿主加速取证只记日志。Manager 缺失时恢复同摘要官方 APK 或重新审查 pin，不以本地编译件替代。构建通过仍为 `awaiting-device`；实机状态见[验证记录](VALIDATION.md)，完整边界见[项目约束](PROJECT_RULES.md)。

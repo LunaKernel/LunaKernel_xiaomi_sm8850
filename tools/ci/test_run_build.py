@@ -25,6 +25,7 @@ FIXED_PINS = {
 }
 TOOLCHAIN_PATH = "work/tools/toolchain/ci-sm8850-r596125-rust1.97.0-bc39cdb1dc"
 SOURCE_CACHES = ("aosp", "stable", "mainline", "kbuild", "clang", "rust", "build_tools")
+MAP_RANGE_CMD = "work/cache/kernel/arch/arm64/kernel/pi/.map_range.o.cmd"
 
 
 class RunBuildTests(unittest.TestCase):
@@ -89,7 +90,8 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
             f"{COMMON_SOURCE}/scripts/kallsyms.c": "token_syms\n",
             f"{COMMON_SOURCE}/.gitignore": "ignored/\n",
             "work/cache/kernel/.config": "CONFIG_CC_OPT_NO_ADDRSIG=y\nCONFIG_CC_OPT_STRICT_FLEX_ARRAYS=y\n",
-            "work/cache/kernel/arch/arm64/kernel/pi/.map_range.o.cmd": "cc -fno-addrsig -mstrict-align\n",
+            MAP_RANGE_CMD: "cc -fno-addrsig -mstrict-align\n",
+            "patches/backports/kmi6-2026-09-independent/680-probe-cache.tsv": "fixture\n",
         }
         for name, content in files.items():
             path = self.root / name
@@ -449,9 +451,37 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.assertNotEqual(result.returncode, 0)
         self.assert_calls([])
 
+    def test_missing_host_acceleration_evidence_does_not_fail_compile(self):
+        (self.root / "work/cache/kernel/scripts/kallsyms").unlink()
+        # 保留 cache 探测配置，仅移除 -fno-addrsig，覆盖该参数单独缺证。
+        (self.root / MAP_RANGE_CMD).write_text("cc -mstrict-align\n")
+        result = self.run_step("compile")
+        self.assert_success(result)
+        self.assert_calls(list(PHASES[1:]))
+        self.assertIn("[AUDIT] Kbuild 670 kallsyms 优化证据不全", result.stdout)
+        self.assertIn("[AUDIT] Kbuild 680 探测缓存优化证据不全", result.stdout)
+
+    def test_missing_or_partial_strict_alignment_flag_fails_compile(self):
+        path = self.root / MAP_RANGE_CMD
+        for command in (None, "cc -fno-addrsig\n", "cc -mstrict-align-extra\n"):
+            with self.subTest(command=command):
+                if command is None:
+                    path.unlink()
+                else:
+                    path.write_text(command)
+                self.reset_phase_records()
+                result = self.run_step("compile")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("[FAIL] 早期启动 C 的 map_range.o 编译命令缺少 -mstrict-align", result.stderr)
+                self.assertIn("[TIME] build status=0", result.stdout)
+                self.assert_calls(list(PHASES[1:]))
+
     def test_success_then_summary_survives_missing_ccache_stats(self):
         self.assert_success(self.run_step("init"))
-        self.assert_success(self.run_step("compile"))
+        result = self.run_step("compile")
+        self.assert_success(result)
+        self.assertIn("[OK] Kbuild 670 kallsyms 优化证据通过", result.stdout)
+        self.assertIn("[OK] Kbuild 680 探测缓存优化证据通过", result.stdout)
         self.assert_calls(list(PHASES))
         result = self.run_step(
             "summary", CI_CCACHE_USED="true", MOCK_CCACHE_FAIL="1",
@@ -567,14 +597,16 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         for name, data in files.items():
             self.assertEqual((restored / name).read_bytes(), data)
 
-    def test_summary_reports_reference_drift_without_failing(self):
+    def test_summary_reports_reference_drift_and_warnings_without_failing(self):
         build_id = 'luna-xiaomi17-g12345678-20261208-1233'
         report = self.root / 'work/audit' / build_id / 'snapshot/summary.tsv'
         report.parent.mkdir(parents=True)
-        report.write_text('DRIFT\tvendor-kmi.full.count\t4769\t4771\n')
+        report.write_text('DRIFT\tvendor-kmi.full.count\t4769\t4771\n'
+                          'WARN\tstg.full\t-\t提取失败\n')
         self.assert_success(self.run_step('summary', LUNA_BUILD_ID=build_id))
-        self.assertIn('参考差异（非阻断）：`vendor-kmi.full.count`：`4769` → `4771`',
-                      (self.temp / 'summary.md').read_text())
+        summary = (self.temp / 'summary.md').read_text()
+        self.assertIn('参考差异（非阻断）：`vendor-kmi.full.count`：`4769` → `4771`', summary)
+        self.assertIn('审计未完成（非阻断）：`stg.full`：提取失败', summary)
 
     def test_summary_without_destination_is_optional(self):
         self.assert_success(self.run_step("summary", GITHUB_STEP_SUMMARY=""))

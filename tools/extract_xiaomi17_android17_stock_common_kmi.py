@@ -604,6 +604,7 @@ def main() -> None:
         default=Path("sources/aosp_common_backport_audit"),
         help="fixed official AOSP audit repository prepared by patches/init.sh",
     )
+    parser.add_argument("--avbtool", type=Path, default=Path("avbtool"))
     parser.add_argument("--fsck-erofs", type=Path, default=Path("work/tools/stock-evidence/fsck.erofs"))
     parser.add_argument("--kmod", type=Path, default=Path("work/tools/stock-evidence/depmod"))
     parser.add_argument("--unpack-bootimg", type=Path, default=Path("/usr/bin/unpack_bootimg"))
@@ -635,6 +636,9 @@ def main() -> None:
             "system_dlkm.img size mismatch: "
             f"{args.system_dlkm_image.stat().st_size} != {SYSTEM_DLKM_SIZE}"
         )
+    # CI later checks the exact image digest bound to this manifest.
+    for image in (args.vendor_dlkm_image, args.system_dlkm_image):
+        run([str(args.avbtool), "verify_image", "--image", str(image)])
     kernel_digest = parse_boot_image(args.boot_image)
     verify_stock_ikconfig(args.extract_ikconfig, args.boot_image)
     if "binder.impl=rust" in vendor_boot_cmdline(args.vendor_boot_image).split():

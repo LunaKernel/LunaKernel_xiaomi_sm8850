@@ -10,7 +10,7 @@ import unittest
 
 SOURCE = (Path(__file__).resolve().parents[2] / 'patches/build.sh').read_text()
 DEFINITIONS = SOURCE[:SOURCE.index('\nSCRIPT_SOURCE=')]
-BEFORE_PACKAGING = SOURCE[SOURCE.index('\nverify_symbol_list_exports "'):
+BEFORE_PACKAGING = SOURCE[SOURCE.index('\nverify_stage_abi\n'):
                           SOURCE.index('\nRELEASE_ARTIFACTS=()')]
 REQUIRED = 'stock_required'
 EXPORTS = {'blk_crypto_profile_destroy': '0x24f979df',
@@ -80,6 +80,45 @@ class BuildSnapshotTests(unittest.TestCase):
                       + self.env['STAGE_ABI_SHA256'], report)
         self.assertIn('MATCH\thard.stock-vmlinux-tuples.count\t1\t1', report)
         self.assertIn('# drift_count=2', report)
+
+    def test_bad_or_missing_references_do_not_stop_packaging(self):
+        self.env.update(STAGE_CONFIG_SHA256='', VENDOR_KMI_BASELINE_COUNT='not-a-count')
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'delivery').is_dir())
+        report = (self.root / 'summary.tsv').read_text()
+        self.assertIn('WARN\timage.config.sha256\t-\t', report)
+        self.assertIn('WARN\tvendor-kmi.full.count\t-\t', report)
+        self.assertTrue((self.root / 'vendor-kmi.full.tsv').is_file())
+
+    def test_stg_failure_does_not_stop_packaging(self):
+        self.write('build-tools/bin/stg', '#!/bin/sh\necho extraction-failed >&2\nexit 1\n')
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'delivery').is_dir())
+        self.assertIn('WARN\tstg.full\t-\t', (self.root / 'summary.tsv').read_text())
+        self.assertIn('extraction-failed', (self.root / 'stg.stderr').read_text())
+
+    def test_symbol_table_rejects_duplicate_providers_or_malformed_rows(self):
+        required = self.symvers.splitlines(keepends=True)[-1]
+        for row, reason in ((required.replace('vmlinux', 'other/provider'), '重复符号提供者'),
+                            (required.rstrip() + '\n', '五列格式非法')):
+            with self.subTest(reason=reason):
+                self.write('Module.symvers', self.symvers + row)
+                result = self.run_audit()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((self.root / 'delivery').exists())
+
+    def test_stock_image_identity_rejects_same_size_different_bytes(self):
+        self.env.update(ANDROID17_STOCK_SYSTEM_DLKM_FILE='stock.img',
+                        ANDROID17_STOCK_SYSTEM_DLKM_SHA256=sha('a'))
+        self.write('stock.img', 'a')
+        self.assertEqual(self.run_audit('verify_android17_stock_system_dlkm_identity\n').returncode, 0)
+        self.write('stock.img', 'b')
+        result = self.run_audit('verify_android17_stock_system_dlkm_identity\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SHA-256 与固定 OTA 不符', result.stderr)
 
     def test_stock_missing_symbol_and_wrong_crc_stop_before_packaging(self):
         for symvers, reason in ((self.symvers.rsplit('0x12345678', 1)[0], 'vmlinux 符号缺失'),

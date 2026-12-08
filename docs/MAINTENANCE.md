@@ -50,7 +50,7 @@
 ## 6. CI、交付与验收
 
 1. 在 `main` 手动派发 [`build.yml`](../.github/workflows/build.yml)，记录 run、attempt、完整项目 SHA 和关键阶段耗时。CI 通过构建、模块闭包和交付检查后，`notify` 发送 AK3 ZIP 与官方 Manager。
-2. 固定 OTA 消费者缺符号、CRC/provider/namespace/vermagic 或其他加载条件不兼容时，修复后重新构建；不能用新参考值替代修复。全量快照的 `DRIFT` 仅归档，不自动更新 pin，也不要求为此重跑 CI。
+2. 固定 OTA 消费者缺符号、CRC/provider/namespace/vermagic 或其他加载条件不兼容时，修复后重新构建；不能用新参考值替代修复。全量快照的 `DRIFT` 与审计 `WARN` 仅记录，不自动更新 pin，也不要求为此重跑 CI。
 3. 记录精确 artifact、原始 Image SHA-256、Telegram 结果和 `release.tsv` 的 `awaiting-device`。通知失败时，先核对是否已送达，再在有效期内复用同次构建产物重跑 notify。
 4. Telegram 交付后由用户按[真机验证规则](PROJECT_RULES.md#6-真机验证)验收，绑定 run/attempt、项目提交、Image 摘要和目标 OTA；通过后在[验证记录](VALIDATION.md)记为 `accepted`。
 
