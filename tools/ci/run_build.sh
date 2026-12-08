@@ -179,12 +179,13 @@ PY
 }
 
 phase() {
-    local script="$1" path="$2" remaining started status
+    local script="$1" remaining started status
+    shift
     remaining="$(( ${CI_BUILD_DEADLINE:?} - $(date +%s) ))"
     (( remaining > 0 )) || fail '构建主体已达到 330 分钟软时限'
     started="$(date +%s)"
     printf '::group::%s\n' "${script}"
-    if timeout --signal=TERM --kill-after=30s "${remaining}s" bash "${path}" \
+    if timeout --signal=TERM --kill-after=30s "${remaining}s" "$@" \
         2>&1 | tee "${CI_RUN_DIR}/logs/${script}.log"; then
         status=0
     else
@@ -198,12 +199,12 @@ phase() {
 }
 
 compile() {
-    phase patch patches/patch.sh
-    phase patch_external patches/patch_external.sh
+    phase patch bash patches/patch.sh
+    phase patch_external bash patches/patch_external.sh
     export CCACHE_DIR="${ROOT}/work/cache/ccache" CCACHE_COMPILERCHECK=content
     ccache --zero-stats
     printf 'CI_CCACHE_USED=true\n' >> "${GITHUB_ENV:?}"
-    phase build patches/build.sh
+    phase build bash patches/build.sh
     local map_range_cmd="${BUILD_DIR}/arch/arm64/kernel/pi/.map_range.o.cmd"
 
     # 宿主加速取证不属于设备启动条件。
@@ -291,8 +292,8 @@ case "${1:-}" in
             init)
                 validate_fixed_dependencies
                 packing_cache_paths >/dev/null
-                phase init patches/init.sh
-                python3 "${ROOT}/tools/ci_dependencies.py" check-stock-image --workspace "${ROOT}"
+                phase init bash patches/init.sh
+                phase verify-stock python3 "${ROOT}/tools/ci_dependencies.py" check-stock-image --workspace "${ROOT}"
                 cache_sizes
                 ;;
             compile) compile ;;
