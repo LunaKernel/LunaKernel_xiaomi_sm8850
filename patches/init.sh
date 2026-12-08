@@ -14,7 +14,11 @@ log_step() { printf '[STEP] %s\n' "$1"; }
 log_success() { printf '[OK] %s\n' "$1"; }
 
 parse_init_args() {
-    [ "$#" = 0 ] || die "用法: ./patches/init.sh"
+    case "$#:${1-}" in
+        0:) INIT_MODE=build ;;
+        1:--stock-tools) INIT_MODE=stock-tools ;;
+        *) die "用法: ./patches/init.sh [--stock-tools]" ;;
+    esac
 }
 
 validate_init_fetch_jobs() {
@@ -290,6 +294,32 @@ prepare_toolchain_assets() {
 
 prepare_stock_tools() {
     local file stock_tools_dir
+    local repo="https://android.googlesource.com/kernel/prebuilts/build-tools"
+    local WORK_DIR DL_DIR
+    WORK_DIR="$(resolve_workspace_path "${BUILD_WORK_DIR:-work}")"
+    DL_DIR="${WORK_DIR}/cache/downloads/stock-tools"
+    [[ "${STOCK_AUDIT_TOOLS_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock 解析工具 commit 格式错误"
+    [[ "${STOCK_FSCK_EROFS_GIT_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock fsck.erofs Git blob 格式错误"
+    [[ "${STOCK_KMOD_GIT_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock kmod Git blob 格式错误"
+    [[ "${STOCK_LIBCXX_GIT_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock libc++ Git blob 格式错误"
+    local -A TC_PKGS=(
+        [stock-fsck.erofs]="${repo}/+/${STOCK_AUDIT_TOOLS_COMMIT}/linux-x86/bin/fsck.erofs?format=TEXT"
+        [stock-depmod]="${repo}/+/${STOCK_AUDIT_TOOLS_COMMIT}/linux-x86/bin/depmod?format=TEXT"
+        [stock-libc++.so]="${repo}/+/${STOCK_AUDIT_TOOLS_COMMIT}/linux-x86/lib64/libc++.so?format=TEXT"
+    )
+    local -A TC_SHA256=(
+        [stock-fsck.erofs]="${STOCK_FSCK_EROFS_SHA256:?缺少 stock fsck.erofs SHA-256 pin}"
+        [stock-depmod]="${STOCK_KMOD_SHA256:?缺少 stock kmod SHA-256 pin}"
+        [stock-libc++.so]="${STOCK_LIBCXX_SHA256:?缺少 stock libc++ SHA-256 pin}"
+    )
+    local -A TC_GIT_BLOB=(
+        [stock-fsck.erofs]="${STOCK_FSCK_EROFS_GIT_BLOB}"
+        [stock-depmod]="${STOCK_KMOD_GIT_BLOB}"
+        [stock-libc++.so]="${STOCK_LIBCXX_GIT_BLOB}"
+    )
+    for file in "${!TC_SHA256[@]}"; do
+        [[ "${TC_SHA256[$file]}" =~ ^[0-9a-f]{64}$ ]] || die "stock 解析工具 SHA-256 格式错误: ${file}"
+    done
     prepare_toolchain_assets stock-fsck.erofs stock-depmod stock-libc++.so
     stock_tools_dir="${WORK_DIR}/tools/stock-evidence"
     [ ! -L "${WORK_DIR}" ] && [ ! -L "${WORK_DIR}/tools" ] && [ ! -L "${stock_tools_dir}" ] || \
@@ -337,7 +367,6 @@ validate_dependency_pins() {
 setup_toolchain() {
     local prepared
     mkdir -p "${DL_DIR}" "$(dirname "${CI_TOOLCHAIN_DIR}")"
-    prepare_stock_tools
     if verify_installed_toolchain; then return; fi
     prepared="$(python3 "${HOST_WORKSPACE_DIR}/tools/ci_dependencies.py" prepare-toolchain \
         --workspace "${HOST_WORKSPACE_DIR}")" || die "固定工具链包准备失败"
@@ -414,8 +443,13 @@ SCRIPT_SOURCE="${BASH_SOURCE[0]:-$0}"
 HOST_WORKSPACE_DIR="$(cd "$(dirname "${SCRIPT_SOURCE}")/.." && pwd -P)"
 parse_init_args "$@"
 [ -f "${HOST_WORKSPACE_DIR}/.env" ] || die "缺少受版本控制的 .env"
-validate_init_fetch_jobs
+[[ "${INIT_MODE}" == stock-tools ]] || validate_init_fetch_jobs
 load_env_file "${HOST_WORKSPACE_DIR}/.env"
+if [[ "${INIT_MODE}" == stock-tools ]]; then
+    prepare_stock_tools
+    log_success "stock 清单重建工具准备完成"
+    exit 0
+fi
 validate_dependency_pins
 [ "${ENABLE_KERNELSU:-0}" = "1" ] || \
     die "Luna 固定构建只支持 ENABLE_KERNELSU=1；拒绝未审计的第二套产品矩阵"
@@ -528,29 +562,11 @@ AOSP_HOST_BC_COMMIT="${AOSP_HOST_BC_COMMIT:?缺少 bc commit pin}"
 [[ "${AOSP_HOST_BC_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "bc commit 格式错误"
 [[ "${CI_BINDGEN_GIT_BLOB}" =~ ^[0-9a-f]{40}$ ]] || die "bindgen Git blob 格式错误"
 [[ "${CI_HOST_BC_GIT_BLOB}" =~ ^[0-9a-f]{40}$ ]] || die "bc Git blob 格式错误"
-[[ "${STOCK_AUDIT_TOOLS_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock 解析工具 commit 格式错误"
-[[ "${STOCK_FSCK_EROFS_GIT_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock fsck.erofs Git blob 格式错误"
-[[ "${STOCK_KMOD_GIT_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock kmod Git blob 格式错误"
-[[ "${STOCK_LIBCXX_GIT_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] || die "stock libc++ Git blob 格式错误"
 [ "${CI_BINDGEN_URL}" = "https://android.googlesource.com/platform/prebuilts/clang-tools/+/${AOSP_BINDGEN_COMMIT}/linux-x86/bin/bindgen?format=TEXT" ] || \
     die "bindgen 必须来自固定 AOSP Gitiles 提交"
 [ "${CI_HOST_BC_URL}" = "https://android.googlesource.com/platform/prebuilts/build-tools/+/${AOSP_HOST_BC_COMMIT}/linux-x86/bin/gavinhoward-bc?format=TEXT" ] || \
     die "bc 必须来自固定 AOSP Gitiles 提交"
-declare -A TC_PKGS=(
-    [stock-fsck.erofs]="${AOSP_BUILD_TOOLS_REPO}/+/${STOCK_AUDIT_TOOLS_COMMIT}/linux-x86/bin/fsck.erofs?format=TEXT"
-    [stock-depmod]="${AOSP_BUILD_TOOLS_REPO}/+/${STOCK_AUDIT_TOOLS_COMMIT}/linux-x86/bin/depmod?format=TEXT"
-    [stock-libc++.so]="${AOSP_BUILD_TOOLS_REPO}/+/${STOCK_AUDIT_TOOLS_COMMIT}/linux-x86/lib64/libc++.so?format=TEXT"
-)
-declare -A TC_SHA256=(
-    [stock-fsck.erofs]="${STOCK_FSCK_EROFS_SHA256:?缺少 stock fsck.erofs SHA-256 pin}"
-    [stock-depmod]="${STOCK_KMOD_SHA256:?缺少 stock kmod SHA-256 pin}"
-    [stock-libc++.so]="${STOCK_LIBCXX_SHA256:?缺少 stock libc++ SHA-256 pin}"
-)
-declare -A TC_GIT_BLOB=(
-    [stock-fsck.erofs]="${STOCK_FSCK_EROFS_GIT_BLOB}"
-    [stock-depmod]="${STOCK_KMOD_GIT_BLOB}"
-    [stock-libc++.so]="${STOCK_LIBCXX_GIT_BLOB}"
-)
+
 
 prepare_kernel_sources() {
     local AUTOFDO_PROFILE KSU_MANAGER_APK BACKPORT_BUNDLE_DIR

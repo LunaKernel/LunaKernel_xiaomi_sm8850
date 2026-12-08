@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """离线验证 fixed 初始化的 pin、安装树与准备边界。"""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -177,7 +178,7 @@ python3() {
         (self.root / "toolchain").mkdir()
         result = self.run_script(self.toolchain_script("CI_TOOLCHAIN_BUNDLE_SHA256=fixed-pin"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.count("stock\n"), 1)
+        self.assertNotIn("stock\n", result.stdout)
         self.assertIn("identity", result.stdout)
         self.assertNotIn("helper|", result.stderr)
         self.assertNotIn("official-sources", result.stdout)
@@ -198,7 +199,7 @@ python3() {
         self.assertIn("prepare-toolchain --workspace", result.stderr)
         self.assertIn("tree|", result.stderr)
         self.assertIn("identity", result.stdout)
-        self.assertIn("stock", result.stdout)
+        self.assertNotIn("stock", result.stdout)
         self.assertNotIn("official-sources", result.stdout)
 
     def test_toolchain_bundle_failure_wrong_path_or_tree_stops_install(self):
@@ -213,6 +214,42 @@ python3() {
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("identity", result.stdout)
                 self.assertNotIn("official-sources", result.stdout)
+
+    def test_stock_maintenance_mode_only_needs_its_pins_and_cached_tools(self):
+        patches = self.root / 'patches'
+        script = patches / 'init.sh'
+        script.write_text(SOURCE)
+        cache = self.root / 'work/cache/downloads/stock-tools'
+        cache.mkdir(parents=True)
+        pins = {'STOCK_AUDIT_TOOLS_COMMIT': '1' * 40}
+        tools = {'FSCK_EROFS': 'fsck.erofs', 'KMOD': 'depmod', 'LIBCXX': 'libc++.so'}
+        for key, name in tools.items():
+            data = name.encode()
+            (cache / ('stock-' + name)).write_bytes(data)
+            pins[f'STOCK_{key}_SHA256'] = hashlib.sha256(data).hexdigest()
+            pins[f'STOCK_{key}_GIT_BLOB'] = hashlib.sha1(
+                f'blob {len(data)}\0'.encode() + data).hexdigest()
+        (self.root / '.env').write_text(''.join(f'{k}={v}\n' for k, v in pins.items()))
+        result = self.run_script('bash "$1" --stock-tools', [str(script)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dest = self.root / 'work/tools/stock-evidence'
+        for name in ('fsck.erofs', 'depmod', 'lib64/libc++.so'):
+            self.assertEqual((dest / name).read_bytes(), Path(name).name.encode())
+        (cache / 'stock-depmod').write_bytes(b'wrong')
+        result = self.run_script('bash "$1" --stock-tools', [str(script)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SHA-256', result.stderr)
+
+    def test_daily_initialization_does_not_require_stock_pins(self):
+        # Run the real preflight with all stock parser pins removed, stopping before network I/O.
+        script = self.root / 'patches/init.sh'
+        script.write_text(SOURCE[:SOURCE.index('\nprepare_build_dependencies\n')] +
+                          '\nprintf "reached-build-preparation\\n"\n')
+        (self.root / '.env').write_text('\n'.join(line for line in
+            (ROOT / '.env').read_text().splitlines() if not line.startswith('STOCK_')) + '\n')
+        result = self.run_script('bash "$1"', [str(script)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('reached-build-preparation', result.stdout)
 
     def test_daily_bundle_uses_shared_scheduler_without_nesting(self):
         definitions = "\n".join(function(name) for name in (
