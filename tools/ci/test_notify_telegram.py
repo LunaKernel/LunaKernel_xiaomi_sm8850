@@ -128,6 +128,30 @@ class NotifyTests(unittest.TestCase):
         path.symlink_to(target)
         self.assert_local_failure()
 
+    def test_channel_limit_does_not_prevent_artifact_export(self):
+        kernel, audit, _ = notify.release_artifacts.release_directories(self.build_id)
+        for directory in (kernel, audit):
+            (self.root / directory).mkdir(parents=True)
+        records = []
+        for directory, name, data in ((kernel, self.zip, self.files[self.zip]),
+                                      (kernel, self.manager, self.files[self.apk]),
+                                      (kernel, 'Image-' + self.stem, b'image'),
+                                      (audit, self.stem + '-audit.zip', b'audit')):
+            path = self.root / directory / name
+            path.write_bytes(data)
+            records.append(f'{notify.release_artifacts.sha256(path)}  {directory}/{name}\n')
+        (self.root / audit / '.build-artifacts').write_text(''.join(records))
+        (self.root / audit / 'release.tsv').write_text(
+            f'field\tvalue\nbuild_id\t{self.build_id}\nproject_commit\t{self.commit}\n'
+            f'validation_status\tawaiting-device\nksu_manager_apk\t{self.manager}\n')
+        delivery = self.root / 'delivery'
+        with mock.patch.object(notify, 'MAX_UPLOAD_BYTES', 4):
+            notify.export_delivery(self.root, self.build_id, self.commit, delivery)
+            self.assertEqual((delivery / self.zip).read_bytes(), self.files[self.zip])
+            with self.assertRaisesRegex(ValueError, '超过 50 MB'):
+                notify.checked_documents(delivery, self.build_id, self.commit)
+        self.network.assert_not_called()
+
     def test_both_sizes_are_checked_before_sending(self):
         (self.root / self.apk).write_bytes(b"x" * 101)
         self.write_manifest()

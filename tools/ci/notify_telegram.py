@@ -74,7 +74,7 @@ def export_delivery(workspace, build_id, project_commit, destination):
     hashes = {name: records[relative] for name, relative in sources.items()}
     require(hashes[manager] == manager_sha, "发布 Manager SHA-256 与官方 pin 不符")
     for relative in sources.values():
-        check_size(workspace / relative)
+        require((workspace / relative).stat().st_size > 0, "交付附件为空: " + relative)
 
     destination.mkdir()
     for name, relative in sources.items():
