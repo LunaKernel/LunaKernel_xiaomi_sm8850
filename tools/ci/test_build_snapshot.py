@@ -16,7 +16,7 @@ from stock_module_exports import IMAGES, render_manifest
 SOURCE = (ROOT / 'patches/build.sh').read_text()
 REFERENCE_DEFAULTS = SOURCE[SOURCE.index('\nSTAGE_CONFIG_LINES='):SOURCE.index('\nANDROID17_STOCK_ABI_FILE=')]
 DEFINITIONS = SOURCE[:SOURCE.index('\nSCRIPT_SOURCE=')]
-BEFORE_PACKAGING = SOURCE[SOURCE.index('\nverify_stage_abi\n'):
+BEFORE_PACKAGING = SOURCE[SOURCE.index('\nEMBEDDED_CONFIG_FILE='):
                           SOURCE.index('\nRELEASE_ARTIFACTS=()')]
 REQUIRED = 'stock_required'
 EXPORTS = {'blk_crypto_profile_destroy': '0x24f979df',
@@ -121,6 +121,41 @@ class BuildSnapshotTests(unittest.TestCase):
         self.assertTrue((self.root / 'delivery').is_dir())
         self.assertIn('WARN\tstg.full\t-\t', (self.root / 'summary.tsv').read_text())
         self.assertIn('extraction-failed', (self.root / 'stg.stderr').read_text())
+
+    def set_remaining_seconds(self, seconds):
+        now = 1700000000
+        self.write('bin/date', f'#!/bin/sh\necho {now}\n').chmod(0o755)
+        self.env.update(PATH=str(self.root / 'bin') + ':' + self.env['PATH'], CI_BUILD_DEADLINE=str(now + seconds))
+
+    def test_stg_timeout_is_a_warning_and_leaves_packaging_time(self):
+        # 剩余 186s = 打包 180s + 强制终止宽限 5s + 真正允许的提取时间 1s。
+        self.set_remaining_seconds(186)
+        self.write('build-tools/bin/stg', '#!/bin/sh\ntouch stg.started\nexec sleep 30\n')
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'stg.started').is_file())
+        self.assertTrue((self.root / 'delivery').is_dir())
+        report = (self.root / 'summary.tsv').read_text()
+        self.assertIn('WARN\tstg.full\t-\tSTG 提取超时或被终止（预算 1 秒）', report)
+        self.assertNotIn('MATCH\tstg.full.', report)
+
+    def test_stg_never_starts_in_packaging_reserve(self):
+        self.set_remaining_seconds(185)
+        self.write('build-tools/bin/stg', '#!/bin/sh\ntouch stg.started\n')
+        result = self.run_audit()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / 'stg.started').exists())
+        self.assertTrue((self.root / 'delivery').is_dir())
+        self.assertIn('WARN\tstg.full\t-\tCI 剩余时间', (self.root / 'summary.tsv').read_text())
+
+    def test_bad_image_stops_before_stg(self):
+        self.write('Image', 'wrong version\n')
+        self.write('build-tools/bin/stg', '#!/bin/sh\ntouch stg.started\n')
+        result = self.run_audit()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Image 缺少完整目标版本行', result.stderr)
+        self.assertFalse((self.root / 'stg.started').exists())
+        self.assertFalse((self.root / 'delivery').exists())
 
     def test_vmlinux_export_shadowing_stock_module_stops_before_packaging(self):
         self.write('Module.symvers', self.symvers + '0xaabbccdd\tstock_only\tvmlinux\tEXPORT_SYMBOL\t\n')

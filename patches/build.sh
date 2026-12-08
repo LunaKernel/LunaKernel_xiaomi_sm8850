@@ -1334,11 +1334,25 @@ audit_full_stg() {
     local stg_bin="${CI_TOOLCHAIN_DIR}/build-tools/bin/stg"
     local abi_stg_filter="${AUDIT_DIR}/abi-exported-symbols"
     local abi_stg="${AUDIT_DIR}/abi-exported.stg"
+    # 独立运行也限制提取时间；CI 另为强制终止和后续归档、打包留出余量。
+    local budget=300 kill_grace=5 packaging_reserve=180 available
+    if [[ -n "${CI_BUILD_DEADLINE:-}" ]]; then
+        if ! [[ "${CI_BUILD_DEADLINE}" =~ ^[1-9][0-9]{0,9}$ ]]; then
+            audit_warn "stg.full" 'CI 截止时间无效，跳过 STG 提取'
+            return 0
+        fi
+        available=$((CI_BUILD_DEADLINE - $(date +%s) - kill_grace - packaging_reserve))
+        if (( available <= 0 )); then
+            audit_warn "stg.full" 'CI 剩余时间已留给归档和打包，跳过 STG 提取'
+            return 0
+        fi
+        if (( available < budget )); then budget=${available}; fi
+    fi
     if [ ! -x "${stg_bin}" ]; then
         audit_warn "stg.full" 'STG 提取工具不可用'
     elif printf '[abi_symbol_list]\n' > "${abi_stg_filter}" &&
         awk -F '\t' '{ print "  " $2 }' "${full_vmlinux}" >> "${abi_stg_filter}" &&
-        "${stg_bin}" --elf "${BUILD_DIR}/vmlinux" \
+        timeout --kill-after="${kill_grace}s" "${budget}s" "${stg_bin}" --elf "${BUILD_DIR}/vmlinux" \
             --symbols ":${abi_stg_filter}" --output "${abi_stg}" 2> "${AUDIT_DIR}/stg.stderr" &&
         # 先核对本次过滤名单；历史摘要相同不能证明新导出没有漏提。
         abi_stg_symbol_count="$(LC_ALL=C awk -F '\t' '
@@ -1358,7 +1372,10 @@ audit_full_stg() {
         audit_compare "stg.full.count" "${STAGE_ABI_EXPORT_COUNT}" "${abi_stg_symbol_count}"
         audit_compare "stg.full.sha256" "${STAGE_ABI_STG_SHA256}" "${abi_stg_sha256}"
     else
-        audit_warn "stg.full" 'STG 提取失败或未完整覆盖本次 vmlinux 导出，未作参考比对'
+        case "$?" in
+            124|137) audit_warn "stg.full" "STG 提取超时或被终止（预算 ${budget} 秒），未作参考比对" ;;
+            *) audit_warn "stg.full" 'STG 提取失败或未完整覆盖本次 vmlinux 导出，未作参考比对' ;;
+        esac
     fi
 }
 
@@ -1945,8 +1962,6 @@ log_success "全量模块通过 modpost (${MODULE_COUNT} 个)，仅链接 ${MODU
 [ "${ENABLE_BBG}" != "1" ] || verify_bbg_build
 verify_stage5_selected_build
 
-verify_stage_abi
-
 EMBEDDED_CONFIG_FILE="${AUDIT_DIR}/image.config.current"
 EMBEDDED_CONFIG_LOG="${AUDIT_DIR}/image-config-extract.stderr"
 if ! "${COMMON_DIR}/scripts/extract-ikconfig" "${IMAGE_PATH}" \
@@ -1958,10 +1973,11 @@ EMBEDDED_CONFIG_SHA256="$(sha256sum "${EMBEDDED_CONFIG_FILE}" | awk '{ print $1 
 GENERATED_CONFIG_SHA256="$(sha256sum "${BUILD_DIR}/.config" | awk '{ print $1 }')"
 [ "${EMBEDDED_CONFIG_SHA256}" = "${GENERATED_CONFIG_SHA256}" ] || \
     die "Image 内嵌配置与本次已审查生成配置不一致"
-audit_compare "image.config.lines" "${STAGE_CONFIG_LINES}" "${EMBEDDED_CONFIG_LINES}"
-audit_compare "image.config.sha256" "${STAGE_CONFIG_SHA256}" "${EMBEDDED_CONFIG_SHA256}"
 ACTUAL_VERSION_LINE="$(strings "${IMAGE_PATH}" | grep -Fx -- "${EXPECTED_VERSION_LINE}" | sort -u || true)"
 [ "${ACTUAL_VERSION_LINE}" = "${EXPECTED_VERSION_LINE}" ] || die "Image 缺少完整目标版本行"
+audit_compare "image.config.lines" "${STAGE_CONFIG_LINES}" "${EMBEDDED_CONFIG_LINES}"
+audit_compare "image.config.sha256" "${STAGE_CONFIG_SHA256}" "${EMBEDDED_CONFIG_SHA256}"
+verify_stage_abi
 
 printf '# drift_count=%s\n' "${AUDIT_DRIFT_COUNT}" >> "${AUDIT_REPORT}"
 printf '[AUDIT] 全量参考快照差异 %s 项（仅记录，不阻断打包）\n' "${AUDIT_DRIFT_COUNT}"
