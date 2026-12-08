@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import zipfile
 
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -46,12 +47,15 @@ class RunBuildTests(unittest.TestCase):
         # 只生成公开测试 pin，不读取项目真实 .env 或实际镜像。
         keys = """
 CI_TOOLCHAIN_TREE_SHA256 SM8850_C_ARCH SM8850_TUNE_CPU
-AOSP_AUTOFDO_PROFILE_SHA256 CI_CLANG_REVISION STOCK_FSCK_EROFS_SHA256 STOCK_KMOD_SHA256
-STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
+AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
 """.split()
         pins = dict.fromkeys(keys, "fixture")
         pins.update({
             "AK3_TEMPLATE_URL": "https://example.invalid/ak3-template.tar.gz",
+            "MAGISK_VERSION": "31.1",
+            "MAGISK_APK_SHA256": "a" * 64,
+            "AK3_ARM64_TOOLS_COMMIT": "b" * 40,
+            "AK3_BUSYBOX_SHA256": "c" * 64,
             "AK3_TEMPLATE_SHA256": "8" * 64,
             "AK3_TEMPLATE_TREE_SHA256": "9" * 64,
             "ANDROID17_STOCK_SYSTEM_DLKM_URL": "https://example.invalid/system_dlkm.img",
@@ -252,9 +256,8 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
             "common_path": COMMON_SOURCE, "backports_path": backports, "toolchain_path": TOOLCHAIN_PATH,
         })
         self.assertCountEqual(output['downloads_paths'].splitlines(), [
-            'work/cache/downloads/toolchain-fixture/stock-fsck.erofs',
-            'work/cache/downloads/toolchain-fixture/stock-depmod',
-            'work/cache/downloads/toolchain-fixture/stock-libc++.so',
+            'work/tools/magisk/v31.1/Magisk-v31.1.apk',
+            'work/tools/anykernel3/' + 'b' * 40 + '/busybox-arm64',
             'work/cache/downloads/ci-dependencies/' + '8' * 64 + '.tar',
             'work/cache/downloads/ota/os4.0.6.0/system_dlkm.img',
         ])
@@ -461,20 +464,12 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.assertIn("[AUDIT] Kbuild 670 kallsyms 优化证据不全", result.stdout)
         self.assertIn("[AUDIT] Kbuild 680 探测缓存优化证据不全", result.stdout)
 
-    def test_missing_or_partial_strict_alignment_flag_fails_compile(self):
-        path = self.root / MAP_RANGE_CMD
-        for command in (None, "cc -fno-addrsig\n", "cc -mstrict-align-extra\n"):
-            with self.subTest(command=command):
-                if command is None:
-                    path.unlink()
-                else:
-                    path.write_text(command)
-                self.reset_phase_records()
-                result = self.run_step("compile")
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("[FAIL] 早期启动 C 的 map_range.o 编译命令缺少 -mstrict-align", result.stderr)
-                self.assertIn("[TIME] build status=0", result.stdout)
-                self.assert_calls(list(PHASES[1:]))
+    def test_packaging_cache_rejects_restored_symlink_before_init(self):
+        (self.root / 'work/tools/magisk').symlink_to(self.temp, target_is_directory=True)
+        result = self.run_step('init')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('路径不得经过符号链接', result.stderr)
+        self.assert_calls([])
 
     def test_success_then_summary_survives_missing_ccache_stats(self):
         self.assert_success(self.run_step("init"))
@@ -549,6 +544,8 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.assertEqual(json.loads((delivery / "delivery.json").read_text()), {
             "build_id": self.env["LUNA_BUILD_ID"], "project_commit": self.env["LUNA_PROJECT_COMMIT"],
             "validation_status": "awaiting-device",
+            "image_sha256": hashlib.sha256(b"kernel fixture").hexdigest(),
+            "audit_sha256": hashlib.sha256(b"audit fixture").hexdigest(),
             "sha256": {name: hashlib.sha256(data).hexdigest() for name, data in payload.items()},
         })
         for name, data in files.items():
@@ -601,12 +598,30 @@ STOCK_LIBCXX_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         build_id = 'luna-xiaomi17-g12345678-20261208-1233'
         report = self.root / 'work/audit' / build_id / 'snapshot/summary.tsv'
         report.parent.mkdir(parents=True)
-        report.write_text('DRIFT\tvendor-kmi.full.count\t4769\t4771\n'
-                          'WARN\tstg.full\t-\t提取失败\n')
-        self.assert_success(self.run_step('summary', LUNA_BUILD_ID=build_id))
-        summary = (self.temp / 'summary.md').read_text()
-        self.assertIn('参考差异（非阻断）：`vendor-kmi.full.count`：`4769` → `4771`', summary)
-        self.assertIn('审计未完成（非阻断）：`stg.full`：提取失败', summary)
+        records = 'DRIFT\tvendor-kmi.full.count\t4769\t4771\nWARN\tstg.full\t-\t提取失败\n'
+        report.write_text(records + 'WARN\tlive-only\t-\t来自现场\n')
+        archived = report.parents[1] / (build_id.rsplit('-', 1)[0] + '-audit.zip')
+        with zipfile.ZipFile(archived, 'w') as bundle:
+            bundle.writestr('summary.tsv', records + 'WARN\tzip-only\t-\t来自归档\n')
+        for outcome, expected, excluded in [('failure', 'live-only', 'zip-only'),
+                                             ('success', 'zip-only', 'live-only')]:
+            with self.subTest(outcome=outcome):
+                if outcome == 'success':
+                    report.unlink()
+                output = self.temp / ('summary-' + outcome)
+                self.assert_success(self.run_step('summary', LUNA_BUILD_ID=build_id, CI_COMPILE_RESULT=outcome,
+                                                  GITHUB_STEP_SUMMARY=str(output)))
+                summary = output.read_text()
+                self.assertIn('参考差异（非阻断）：`vendor-kmi.full.count`：`4769` → `4771`', summary)
+                self.assertIn('审计未完成（非阻断）：`stg.full`：提取失败', summary)
+                self.assertIn(expected, summary)
+                self.assertNotIn(excluded, summary)
+        other_id = build_id.rsplit('-', 1)[0] + '-2359'
+        output = self.temp / 'summary-other-attempt'
+        self.assert_success(self.run_step('summary', LUNA_BUILD_ID=other_id, CI_COMPILE_RESULT='success',
+                                          GITHUB_STEP_SUMMARY=str(output)))
+        self.assertIn('未能读取本次构建', output.read_text())
+        self.assertNotIn('zip-only', output.read_text())
 
     def test_summary_without_destination_is_optional(self):
         self.assert_success(self.run_step("summary", GITHUB_STEP_SUMMARY=""))

@@ -41,6 +41,36 @@ cache_paths() {
         toolchain "${path}/toolchain/${CI_TOOLCHAIN_NAME}"
 }
 
+# Actions 只恢复两个常规打包下载，不恢复工具目录；恢复后再核对路径，内容由 init 验证。
+packing_cache_paths() {
+    python3 - <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+sys.path.insert(0, 'tools')
+from release_artifacts import checked_path
+
+def pin(key, pattern):
+    value = os.environ[key]
+    if not re.fullmatch(pattern, value):
+        raise SystemExit('打包缓存 pin 无效: ' + key)
+    return value
+
+tools = pin('BUILD_ENVIRONMENT_DIR', r'work/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+')
+version = pin('MAGISK_VERSION', r'[0-9]+(?:\.[0-9]+)*')
+commit = pin('AK3_ARM64_TOOLS_COMMIT', r'[0-9a-f]{40}')
+for key in ('MAGISK_APK_SHA256', 'AK3_BUSYBOX_SHA256'):
+    pin(key, r'[0-9a-f]{64}')
+for relative in (f'{tools}/magisk/v{version}/Magisk-v{version}.apk',
+                 f'{tools}/anykernel3/{commit}/busybox-arm64'):
+    path = checked_path(Path.cwd(), relative)
+    if path.exists() and not path.is_file():
+        raise SystemExit('打包缓存不是普通文件: ' + relative)
+    print(relative)
+PY
+}
+
 check_input() {
     python3 "${ROOT}/tools/ci_dependencies.py" check-input-pins --workspace "${ROOT}"
 }
@@ -58,8 +88,9 @@ require_run() {
 metadata() {
     require_run
     check_input
-    local build_id checkout_gc paths name path
+    local build_id checkout_gc paths packing name path
     paths="$(cache_paths)"
+    packing="$(packing_cache_paths)"
     # checkout 关闭自动 gc；只移除已知附加项，不扩大项目 Git 配置白名单。
     checkout_gc="$(git config --local --get-all gc.auto || true)"
     if [[ -n "${checkout_gc}" ]]; then
@@ -73,19 +104,13 @@ metadata() {
         printf 'CI_RUN_DIR=work/tmp/ci-%s-%s\n' "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"
     } >> "${GITHUB_ENV:?}"
     printf 'project_commit=%s\nbuild_id=%s\n' "${GITHUB_SHA}" "${build_id}" >> "${GITHUB_OUTPUT:?}"
-    python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+    python3 - "${packing}" <<'PY' >> "${GITHUB_OUTPUT}"
 import hashlib
 import os
-import re
+import sys
 
 def identity(keys):
     return hashlib.sha256('\0'.join(key + '=' + os.environ[key] for key in keys).encode()).hexdigest()
-
-def path_pin(key):
-    value = os.environ[key]
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', value):
-        raise SystemExit('下载缓存路径 pin 无效: ' + key)
-    return value
 
 compiler = identity(('CI_TOOLCHAIN_TREE_SHA256',
                      'SM8850_C_ARCH', 'SM8850_TUNE_CPU', 'AOSP_AUTOFDO_PROFILE_SHA256'))
@@ -93,17 +118,16 @@ ccache_prefix = 'luna-ccache-v1-ubuntu24-x64-' + compiler
 print('ccache_prefix=' + ccache_prefix)
 print('ccache_key=' + ccache_prefix + '-commit-' + os.environ['GITHUB_SHA'])
 
-# 工具链和回移已有解包缓存，不再缓存其原始归档。
-downloads = 'work/cache/downloads'
-stock_tools = downloads + '/toolchain-' + path_pin('CI_CLANG_REVISION')
+# 仅缓存日常构建会消费且由 init 验证摘要的确切文件，不缓存父目录或提取工具。
 download_paths = [
-    *(stock_tools + '/' + name for name in ('stock-fsck.erofs', 'stock-depmod', 'stock-libc++.so')),
-    downloads + '/ci-dependencies/' + os.environ['AK3_TEMPLATE_SHA256'] + '.tar',
+    *sys.argv[1].splitlines(),
+    'work/cache/downloads/ci-dependencies/' + os.environ['AK3_TEMPLATE_SHA256'] + '.tar',
     os.environ['ANDROID17_STOCK_SYSTEM_DLKM_IMAGE'],
 ]
-download_keys = ('CI_CLANG_REVISION', 'STOCK_FSCK_EROFS_SHA256', 'STOCK_KMOD_SHA256',
-                 'STOCK_LIBCXX_SHA256', 'AK3_TEMPLATE_SHA256', 'ANDROID17_STOCK_SYSTEM_DLKM_SHA256')
-print('downloads_key=luna-downloads-v2-' + identity(download_keys))
+download_keys = ('MAGISK_VERSION', 'MAGISK_APK_SHA256', 'AK3_ARM64_TOOLS_COMMIT', 'AK3_BUSYBOX_SHA256',
+                 'BUILD_ENVIRONMENT_DIR', 'AK3_TEMPLATE_SHA256', 'ANDROID17_STOCK_SYSTEM_DLKM_SHA256',
+                 'ANDROID17_STOCK_SYSTEM_DLKM_IMAGE')
+print('downloads_key=luna-downloads-v3-' + identity(download_keys))
 print('downloads_paths<<paths', *download_paths, 'paths', sep='\n')
 print('manager_key=luna-manager-v1-' + os.environ['KSU_MANAGER_APK_SHA256'])
 
@@ -181,9 +205,6 @@ compile() {
     printf 'CI_CCACHE_USED=true\n' >> "${GITHUB_ENV:?}"
     phase build patches/build.sh
     local map_range_cmd="${BUILD_DIR}/arch/arm64/kernel/pi/.map_range.o.cmd"
-    [[ -f "${map_range_cmd}" ]] && \
-        grep -Eq -- '(^|[[:space:]])-mstrict-align([[:space:]]|$)' "${map_range_cmd}" 2>/dev/null || \
-        fail '早期启动 C 的 map_range.o 编译命令缺少 -mstrict-align 或命令文件不可读'
 
     # 宿主加速取证不属于设备启动条件。
     if [[ -x "${BUILD_DIR}/scripts/kallsyms" && -s "${BUILD_DIR}/scripts/.kallsyms.cmd" ]] &&
@@ -212,6 +233,19 @@ export_delivery() {
     printf '%s\n' "${outputs}" >> "${GITHUB_OUTPUT:?}"
 }
 
+audit_summary() {
+    local id="${LUNA_BUILD_ID:-}" directory archive
+    [[ "${id}" =~ ^luna-xiaomi17-g[0-9a-f]{8}-[0-9]{8}-[0-9]{4}$ ]] || return 0
+    directory="work/audit/${id}"
+    if [[ "${CI_COMPILE_RESULT:-}" == success ]]; then
+        # 成功时展开目录已清理；归档文件名不含时分，父目录必须是完整 build ID。
+        archive="${directory}/${id%-*}-audit.zip"
+        unzip -p "${archive}" summary.tsv || return 1
+    elif [[ -f "${directory}/snapshot/summary.tsv" ]]; then
+        cat -- "${directory}/snapshot/summary.tsv"
+    fi
+}
+
 summary() {
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
     local stats='未运行 ccache'
@@ -224,11 +258,11 @@ summary() {
     {
         printf '### Luna CI 构建\n\n- 提交：`%s`\n- 构建：`%s`\n' "${GITHUB_SHA:-unknown}" "${LUNA_BUILD_ID:-未生成}"
         printf -- '- 构建检查：`%s`；产物上传：`%s`\n' "${CI_COMPILE_RESULT:-未运行}" "${CI_UPLOAD_RESULT:-未运行}"
-        if [[ -n "${LUNA_BUILD_ID:-}" && -f "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv" ]]; then
-            awk -F '\t' '
-                $1 == "DRIFT" { printf "- 参考差异（非阻断）：`%s`：`%s` → `%s`\n", $2, $3, $4 }
-                $1 == "WARN" { printf "- 审计未完成（非阻断）：`%s`：%s\n", $2, $4 }
-            ' "work/audit/${LUNA_BUILD_ID}/snapshot/summary.tsv"
+        if ! audit_summary | awk -F '\t' '
+            $1 == "DRIFT" { printf "- 参考差异（非阻断）：`%s`：`%s` → `%s`\n", $2, $3, $4 }
+            $1 == "WARN" { printf "- 审计未完成（非阻断）：`%s`：%s\n", $2, $4 }
+        '; then
+            printf -- '- 未能读取本次构建的审计摘要（非阻断）。\n'
         fi
         printf -- '- ccache 恢复键：`%s`\n' "${CI_CCACHE_HIT:-未恢复}"
         printf -- '- 依赖精确命中：小型下载=%s，Manager=%s，common=%s，backports=%s，工具链=%s\n' \
@@ -256,6 +290,7 @@ case "${1:-}" in
         case "$1" in
             init)
                 validate_fixed_dependencies
+                packing_cache_paths >/dev/null
                 phase init patches/init.sh
                 python3 "${ROOT}/tools/ci_dependencies.py" check-stock-image --workspace "${ROOT}"
                 cache_sizes

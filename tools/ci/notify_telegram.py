@@ -60,7 +60,8 @@ def export_delivery(workspace, build_id, project_commit, destination):
     state_path = audit_dir + "/release.tsv"
     manifest_path = audit_dir + "/.build-artifacts"
     sources = {name: kernel_dir + "/" + name for name in (kernel_zip, manager)}
-    expected = set(sources.values()) | {kernel_dir + "/Image-" + stem, audit, state_path, manifest_path}
+    image = kernel_dir + "/Image-" + stem
+    expected = set(sources.values()) | {image, audit, state_path, manifest_path}
     require(set(release_artifacts.verify(workspace, build_id)) == expected, "内部构建记录不完整或含额外文件")
     state = dict(line.split("\t", 1) for line in (workspace / state_path).read_text().splitlines()[1:])
     require(state["project_commit"] == project_commit, "发布完整项目提交与本次 CI 不符")
@@ -81,6 +82,7 @@ def export_delivery(workspace, build_id, project_commit, destination):
     (destination / "delivery.json").write_text(json.dumps({
         "build_id": build_id, "project_commit": project_commit,
         "validation_status": "awaiting-device", "sha256": hashes,
+        "image_sha256": records[image], "audit_sha256": records[audit],
     }, sort_keys=True) + "\n", encoding="utf-8")
     return audit
 
@@ -95,7 +97,9 @@ def checked_documents(workspace, build_id, project_commit):
     require(manifest.is_file() and manifest.stat().st_size <= 4096, "交付清单格式错误")
     metadata = json.loads(manifest.read_text(encoding="utf-8"))
     require(isinstance(metadata, dict) and metadata.keys() == {
-                "build_id", "project_commit", "validation_status", "sha256"} and
+                "build_id", "project_commit", "validation_status", "sha256", "image_sha256", "audit_sha256"} and
+            all(isinstance(metadata[key], str) and re.fullmatch(r"[0-9a-f]{64}", metadata[key])
+                for key in ("image_sha256", "audit_sha256")) and
             metadata["build_id"] == build_id and metadata["project_commit"] == project_commit and
             metadata["validation_status"] == "awaiting-device", "交付身份或验收状态错误")
     hashes = metadata["sha256"]

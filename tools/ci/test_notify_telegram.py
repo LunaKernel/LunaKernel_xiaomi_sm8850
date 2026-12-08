@@ -51,7 +51,7 @@ class NotifyTests(unittest.TestCase):
     def write_manifest(self, **overrides):
         self.manifest.write_text(json.dumps({
             "build_id": self.build_id, "project_commit": self.commit,
-            "validation_status": "awaiting-device",
+            "validation_status": "awaiting-device", "image_sha256": "e" * 64, "audit_sha256": "f" * 64,
             "sha256": {name: notify.release_artifacts.sha256(self.root / name) for name in self.files},
             **overrides,
         }))
@@ -102,6 +102,10 @@ class NotifyTests(unittest.TestCase):
 
     def test_new_ci_output_cannot_claim_device_acceptance(self):
         self.write_manifest(validation_status="accepted")
+        self.assert_local_failure()
+
+    def test_unusable_device_verification_hash_is_rejected(self):
+        self.write_manifest(image_sha256="unknown")
         self.assert_local_failure()
 
     def test_extra_attachment_is_rejected(self):

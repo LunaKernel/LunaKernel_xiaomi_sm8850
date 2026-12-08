@@ -115,9 +115,11 @@ def main():
                         'scripts/mod/.empty.o.cmd'}
     # Preflight has rebuilt only these producers. Other saved commands still
     # describe the previous build and are audited after Image/modules finish.
+    early_c = 'arch/arm64/kernel/pi/.map_range.o.cmd'
     if scope:
         paths = {root / path for path, _ in required}
     else:
+        required.add((early_c, 'clang-c'))
         paths = root.rglob('.*.cmd')
     for path in sorted(paths):
         relative = path.relative_to(root).as_posix()
@@ -178,10 +180,18 @@ def main():
                             issues.append(relative + ': incorrect core-only frontend parallelism')
                         if last(args, '-Ccodegen-units=') != '-Ccodegen-units=1':
                             issues.append(relative + ': codegen-units must remain 1')
-                    if relative == 'arch/arm64/kernel/pi/.map_range.o.cmd':
+                    if relative == early_c and kind == 'clang-c':
+                        output = next((args[i + 1] for i in reversed(range(len(args) - 1))
+                                       if args[i] == '-o'), '')
+                        wrappers = [pathlib.PurePosixPath(token).name for token in tokens[:compiler]]
+                        if (wrappers not in ([], ['ccache']) or '-c' not in args
+                                or not pathlib.PurePosixPath(source).match('arch/arm64/kernel/pi/map_range.c')
+                                or not pathlib.PurePosixPath(output).match('arch/arm64/kernel/pi/map_range.o')):
+                            issues.append(relative + ': missing actual early boot C producer')
                         alignment = next((arg for arg in reversed(args) if arg in
-                                          ('-mstrict-align', '-mno-strict-align')), '')
-                        if alignment != '-mstrict-align':
+                                          ('-mstrict-align', '-mno-strict-align',
+                                           '-munaligned-access', '-mno-unaligned-access')), '')
+                        if alignment not in ('-mstrict-align', '-mno-unaligned-access'):
                             issues.append(relative + ': early boot strict alignment lost')
                     skip_profile = (kind == 'clang-bitcode' or relative in no_profile_files
                                     or relative.startswith(no_profile_dirs))

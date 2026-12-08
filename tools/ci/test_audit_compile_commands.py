@@ -1,0 +1,69 @@
+"""Exercise the real preflight/final saved-command audit, without building bitcode."""
+import contextlib
+import io
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import audit_compile_commands as audit
+
+
+class EarlyAlignmentTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.unit = 'arch/arm64/kernel/pi/map_range'
+        self.record = 'arch/arm64/kernel/pi/.map_range.o.cmd'
+        layout = '-enable-ext-tsp-block-placement=1 -ext-tsp-apply-without-profile=0'
+        autofdo = '-sample-profile-even-flow-distribution=1'
+        llvm = layout + ' ' + autofdo
+        self.clang = ('ccache clang --target=aarch64-linux-gnu -march=arch -mtune=tune '
+                      '-mgeneral-regs-only -c ' + ' '.join('-mllvm ' + arg for arg in llvm.split()))
+        rust = ("rustc --target=aarch64-unknown-none-softfloat -Ctarget-cpu=generic "
+                "-Ztune-cpu=tune -Ctarget-feature=-neon -Ccodegen-units=1 -Zprofile-sample-use=prof "
+                f"'-Cllvm-args={llvm}'")
+        for name in ('kernel/sched/.fair.o.cmd', 'mm/.filemap.o.cmd', 'fs/f2fs/.node.o.cmd',
+                     'rust/helpers/.helpers.bc.cmd'):
+            self.save(name, self.clang + ' -fprofile-sample-use=prof src.c')
+        self.save('rust/.kernel.o.cmd', rust + ' src.rs; ' + self.clang + ' src.bc')
+        self.save('rust/.core.o.cmd', rust + ' -Zthreads=8 src.rs')
+        self.argv = ['audit', str(self.root), 'prof', 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
+                     'toolchain', layout, '8', autofdo]
+
+    def save(self, name, cmd):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('savedcmd_obj := ' + cmd + '\n')
+
+    def run_audit(self, *flags):
+        with mock.patch.object(sys, 'argv', [*self.argv, *flags]), mock.patch.object(audit, 'audit_bitcode'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            audit.main()
+
+    def test_only_final_requires_real_strict_aligned_early_c_producer(self):
+        self.run_audit('--preflight')
+        with self.assertRaisesRegex(SystemExit, 'missing required compiler stage: .*map_range.o.cmd/clang-c'):
+            self.run_audit()
+        tail = ' -o ' + self.unit + '.o ' + self.unit + '.c'
+        cmd = self.clang + ' -mno-strict-align -mstrict-align' + tail
+        self.save(self.record, cmd)
+        self.run_audit()
+        for invalid, message in [
+                (cmd.replace(' -mstrict-align', ''), 'strict alignment lost'),
+                (cmd + ' -mno-strict-align', 'strict alignment lost'),
+                (cmd + ' -munaligned-access', 'strict alignment lost'),
+                (cmd.replace('-mstrict-align', '-mstrict-align-extra'), 'strict alignment lost'),
+                (cmd.replace(self.unit + '.c', self.unit + '.S'), 'missing required compiler stage'),
+                (cmd.replace(self.unit + '.o', 'other.o'), 'missing actual early boot C producer'),
+                ('echo ' + cmd, 'missing actual early boot C producer'),
+                (cmd.replace('--target=aarch64-linux-gnu', '--target=x86_64-linux-gnu'),
+                 'missing required compiler stage')]:
+            with self.subTest(command=invalid):
+                self.save(self.record, invalid)
+                with self.assertRaisesRegex(SystemExit, message):
+                    self.run_audit()
+        self.run_audit('--preflight')  # stale map_range command is out of scope
