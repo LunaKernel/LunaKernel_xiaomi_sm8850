@@ -37,9 +37,7 @@
 | SUSFS | `simonpunk/susfs4ksu` 的 `gki-android16-6.12` | common 与 KernelSU 补丁来自同一提交。 |
 | Baseband Guard | `vc-teahouse/Baseband-guard` `main` | common 接口、KSU 凭据标记、LSM 接入。 |
 
-在隔离环境先原样应用官方补丁，再叠加[项目产品策略](PROJECT_RULES.md#2-来源与改动边界)。只有出现明确集成冲突时才做不改变上游语义的最小适配；组件内部问题交由上游处理，严重缺陷或无法局部兼容时放弃候选。更新 KernelSU 时同时核对官方 Manager 的提交、run/artifact、摘要、版本、UAPI 和证书。
-
-r21 暂留 SUSFS `ae15e0fb`。与[候选 `13815a70`](https://gitlab.com/simonpunk/susfs4ksu/-/commit/13815a70fb2f25e01783d4dccf5aa031e9facdbc)的两套官方配对补丁在 r21 common / KernelSU `fcd6978b` 上均通过 `git apply --check`，不是应用冲突。候选同时修复 `ksu_handle_execveat_init()` 的凭据引用泄漏并改变符号过滤策略；本轮不改变该策略。旧版仍有引用泄漏及合法符号误过滤，发布前复核上游配对修复，不混用两版补丁。
+默认更新官方配套版本：在隔离环境原样接入，再验证[项目产品策略](PROJECT_RULES.md#2-来源与改动边界)和补丁重放。无冲突就更新；有冲突但可用极小适配保持上游语义、验证无回归，也应更新。仅在有证据表明候选存在严重缺陷或无法如此适配时保留旧版，并记录原因。组件内部问题交由上游处理。更新 KernelSU 时同时核对官方 Manager 的提交、run/artifact、摘要、版本、UAPI 和证书。
 
 ## 5. 制作并冻结依赖
 
