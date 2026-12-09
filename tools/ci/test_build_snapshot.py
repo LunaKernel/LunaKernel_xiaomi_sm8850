@@ -175,6 +175,14 @@ class BuildSnapshotTests(unittest.TestCase):
                 self.assertIn(reason, result.stderr)
                 self.assertFalse((self.root / 'delivery').exists())
 
+    def test_missing_stock_image_path_pin_stops_before_resolve(self):
+        image_settings = SOURCE[SOURCE.index('\nANDROID17_STOCK_SYSTEM_DLKM_FILE='):
+                                SOURCE.index('\nKERNEL_LOCALVERSION=')]
+        result = self.run_audit('resolve_workspace_path() { die "unexpected resolve"; }\n' + image_settings)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ANDROID17_STOCK_SYSTEM_DLKM_IMAGE', result.stderr)
+        self.assertNotIn('unexpected resolve', result.stderr)
+
     def test_stock_image_identity_rejects_same_size_different_bytes(self):
         self.env.update(ANDROID17_STOCK_SYSTEM_DLKM_FILE='stock.img',
                         ANDROID17_STOCK_SYSTEM_DLKM_SHA256=sha('a'))
