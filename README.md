@@ -9,8 +9,8 @@ Luna Kernel 是为小米 17（`pudding`）HyperOS 4 / Android 17 打造的 4 KiB
 | 项目 | 版本 |
 | --- | --- |
 | 设备 | 小米 17（`pudding`） |
-| 实机验收系统 | HyperOS 4 `OS4.0.6.0.XPCCNXM` / Android 17 |
-| 静态模块闭包 | `OS4.0.6.0.XPCCNXM` |
+| 当前静态模块闭包 | HyperOS 4 `OS4.0.8.0.XPCCNXM` / Android 17 |
+| 历史实机验收系统 | `OS4.0.6.0.XPCCNXM`（仅限下述 Image） |
 | 内核 | Linux 6.12.92（r21）、4 KiB |
 | AOSP 基线 | `android16-6.12-2026-09_r21` / KMI generation 6 |
 | 安装方式 | AnyKernel3，仅替换 boot 中的 `Image` |
@@ -42,7 +42,7 @@ Luna Kernel 是为小米 17（`pudding`）HyperOS 4 / Android 17 打造的 4 KiB
 
 ## 验证状态
 
-`6.12.92-android16-luna-g1d3c30f1-4k` 已在 `OS4.0.6.0.XPCCNXM` 完成实机验收，并通过同一 OTA 的静态模块闭包核对；具体范围见 [验证记录](docs/VALIDATION.md)。
+`6.12.92-android16-luna-g1d3c30f1-4k` 已在 `OS4.0.6.0.XPCCNXM` 完成实机验收，并通过同一 OTA 的静态模块闭包核对。该验收不适用于 `OS4.0.8.0.XPCCNXM`；完整记录见[验证记录](docs/VALIDATION.md)。
 
 ## 文档
 

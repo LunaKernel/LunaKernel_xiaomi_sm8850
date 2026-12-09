@@ -3,7 +3,7 @@
 ## GitHub Actions
 
 - **本地检查**：在仓库根目录运行 `bash tools/ci/check.sh`，检查差异、脚本语法、单元测试、输入 pin 与工作流。推送到 `main` 或向 `main` 提 PR 时，[轻量检查](../.github/workflows/check.yml)自动运行，不编译内核。
-- **完整构建**：在 Actions 选择 [Build Luna Kernel](../.github/workflows/build.yml) → **Run workflow** → `main`。`build` 在 Linux runner 上从干净提交构建、校验并上传产物，不创建 GitHub Release。任务摘要列出提交、构建身份、各阶段耗时、缓存命中及参考差异。
+- **完整构建**：在 Actions 选择 [Build Luna Kernel](../.github/workflows/build.yml) → **Run workflow** → `main`。`build` 在 Linux runner 上从干净提交构建、校验并上传产物，不在主仓打 tag 或创建 GitHub Release。任务摘要列出提交、构建身份、各阶段耗时、缓存命中及参考差异。
 - **通知**：`notify` 用仓库 secrets `TG_BOT_TOKEN`、`CHAT_ID` 将同次构建的 AK3 ZIP 和官方 Manager APK 发到 Telegram。50 MB 是单个 Telegram 附件的发送上限，不限制 Actions 归档。若只在通知阶段失败，可直接下载同次交付件；若是临时网络错误，先核对是否已部分送达，再在产物有效期内单独重跑通知，无需重新编译。
 
 ## 输入与流程
@@ -19,16 +19,16 @@
 
 常规 CI 只需已固定的 `system_dlkm.img` 和清单，不下载仅供重建的解析工具。重建时用 `bash patches/init.sh --stock-tools` 准备专用工具，另备**同一 OTA** 的四个镜像、固定工具链及分类用的 AOSP 历史提交。[提取器](../tools/extract_xiaomi17_android17_stock_common_kmi.py)先校验工具和分区摘要，再核验两份 `dlkm` 的 AVB 哈希树、提取 EROFS，生成 [vmlinux 需求](../abi/xiaomi17-android17-stock-common-abi.tsv)，用 `--module-exports-output` 同次写出[原厂模块导出清单](../abi/xiaomi17-android17-stock-module-exports.tsv)。`--avbtool` 校验工具及其运行库的固定摘要，不接受 PATH 里任意一个同名程序；`--common-repo` 须含官方标签 `android16-6.12-2026-06_r8`，不是常规 CI 的单提交检出。`extract-ikconfig` 默认取自 `.env` 的 `COMMON_SOURCE_DIR`；可用 `--extract-ikconfig` 指定同摘要的副本。镜像不进刷机包。
 
-例如，四镜像放在 `evidence/os4.0.8.0/` 时，用新目录保存候选清单（`$history` 为上述历史仓，`$symvers` 为待评估内核实际编译出的五列表）：
+提取器仅接受 `OS4.0.8.0.XPCCNXM` 的固定镜像。将四镜像放在 `evidence/os4.0.8.0/`，用空目录保存重建结果，与仓内两份清单逐字节对照（`$history` 为上述历史仓，`$symvers` 为待核对内核实际编译出的五列 `Module.symvers`）：
 
 ```bash
-ota=os4.0.8.0
-out=work/tmp/$ota
+out=$(mktemp -d)
 python3 tools/extract_xiaomi17_android17_stock_common_kmi.py \
-  "$out/xiaomi17-android17-stock-common-abi.tsv" --ota "$ota" \
-  --module-exports-output "$out/xiaomi17-android17-stock-module-exports.tsv" \
-  --system-dlkm-image "evidence/$ota/system_dlkm.img" \
+  "$out/abi.tsv" --module-exports-output "$out/exports.tsv" \
+  --system-dlkm-image evidence/os4.0.8.0/system_dlkm.img \
   --common-repo "$history" --module-symvers "$symvers"
+cmp "$out/abi.tsv" abi/xiaomi17-android17-stock-common-abi.tsv
+cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 ```
 
 ## 编译策略

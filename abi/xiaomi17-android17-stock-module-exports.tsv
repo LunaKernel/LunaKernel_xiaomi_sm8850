@@ -1,8 +1,8 @@
 # Luna Kernel Xiaomi 17 stock module exports v1
-# boot.img sha256: ce82db197a3c6ef233c86401fc479ae3ca1af7fe906808ad589ff72b30b024f9
-# vendor_boot.img sha256: c2b4129e36d4ae6a2b45d31a6f23fa580c2a052d7175216cf06963ed03ded309
-# vendor_dlkm.img sha256: 7fb542586c230e3a1226139d472b705ab3543749eb3acacd1c7ee244eddabf52
-# system_dlkm.img sha256: 7775538c8ff97ebdcb6958d0ce9c9f8eca67ae8d7e8867b45ce5dd701bba5af0
+# boot.img sha256: 9f47129b99adf98780fda354321a5d399eca1bea5f1be9fe750ad45f3e2b3725
+# vendor_boot.img sha256: 2ffed93dcd9f02360bf02ddc3de91e056dcc25aab2ba4c0806423512a08f5bb2
+# vendor_dlkm.img sha256: 4ad24dcdd58afc9150e787d2b9ed2c3d0d5069ea5e238a6a893c1f5fbf56cf69
+# system_dlkm.img sha256: e5bd0933a42c562c174815891a3179b7f036da47295889025cc48e78e2f71352
 # symbol	provider (domain:filename; excludes built-in replacement system:rust_binder.ko)
 __SCK__tp_func_bw_hwmon_debug	vendor:qcom-dcvs.ko
 __SCK__tp_func_bw_hwmon_meas	vendor:qcom-dcvs.ko
@@ -2319,9 +2319,11 @@ mca_event_block_notify_register	vendor:mca_event.ko
 mca_event_block_notify_unregister	vendor:mca_event.ko
 mca_event_report_multiple_uevent	vendor:mca_event.ko
 mca_event_report_uevent	vendor:mca_event.ko
+mca_event_report_uevent_ext	vendor:mca_event.ko
 mca_find_votable	vendor:mca_voter.ko
 mca_get_client_vote	vendor:mca_voter.ko
 mca_get_client_vote_locked	vendor:mca_voter.ko
+mca_get_cur_time	vendor:mca_log.ko
 mca_get_effective_client	vendor:mca_voter.ko
 mca_get_effective_client_locked	vendor:mca_voter.ko
 mca_get_effective_result	vendor:mca_voter.ko

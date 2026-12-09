@@ -38,7 +38,7 @@ def delivery_identity(build_id, project_commit):
     require(re.fullmatch(r"KernelSU_[A-Za-z0-9.+-]+_[0-9]+-release\.apk", manager), "Manager 文件名 pin 无效")
     require(re.fullmatch(r"[0-9a-f]{64}", manager_sha), "Manager SHA-256 pin 无效")
     require(fingerprint.startswith("Xiaomi/pudding/pudding:") and
-            fingerprint.endswith("/OS4.0.6.0.XPCCN:user/release-keys"), "OTA 与固定 system_dlkm 身份不一致")
+            fingerprint.endswith("/OS4.0.8.0.XPCCN:user/release-keys"), "OTA 与固定 system_dlkm 身份不一致")
 
     release_artifacts.release_directories(build_id)
     match = release_artifacts.BUILD_ID.fullmatch(build_id)

@@ -1,37 +1,37 @@
 # Luna Kernel Xiaomi 17 Android 17 stock-common ABI evidence v5
-# boot.img sha256: ce82db197a3c6ef233c86401fc479ae3ca1af7fe906808ad589ff72b30b024f9
+# boot.img sha256: 9f47129b99adf98780fda354321a5d399eca1bea5f1be9fe750ad45f3e2b3725
 # boot kernel Image sha256: ed9e27aa606772d058684e023fcb2d3dca876505be90227cc8ca5e5d5b95622b
 # stock kernel release: 6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k
 # stock IKCONFIG: lines=8162 sha256:93028d52d32b64536f4e8b19b6df244b5171fa0b95468e01f09ca1ac6df186a3
 # stock common providers: NETFS_SUPPORT=m RFKILL=m CRYPTO_LIB_ARC4=m CIFS=n BLK_WBT_MQ=n
-# vendor_boot.img sha256: c2b4129e36d4ae6a2b45d31a6f23fa580c2a052d7175216cf06963ed03ded309
+# vendor_boot.img sha256: 2ffed93dcd9f02360bf02ddc3de91e056dcc25aab2ba4c0806423512a08f5bb2
 # vendor_boot bootconfig sha256: bad92331bd65be0207c84a855cb0b9580a504acd89684e3222007b20b683805f; binder.impl=rust absent
-# vendor_boot concatenated DTB: bytes=6557139 sha256:b59bb8d45d52ad5dd4845721a601fabf355a2349f3e9595fb8a137d48b089bd8; binder.impl=rust absent
-# vendor_boot ramdisk sha256: d8cb09c088beeda7b6105f28764766f61e1e67ab9abc51dd07607c55902de659
-# vendor_dlkm.img sha256: 7fb542586c230e3a1226139d472b705ab3543749eb3acacd1c7ee244eddabf52
-# system_dlkm.img: bytes=17281024 sha256:7775538c8ff97ebdcb6958d0ce9c9f8eca67ae8d7e8867b45ce5dd701bba5af0
-# system_dlkm fingerprint: Xiaomi/pudding/pudding:16/BQ2A.260225.001-BP2A.250705.008/OS4.0.6.0.XPCCN:user/release-keys
-# system_dlkm build.prop sha256: 77b0a8e7c17d4720478d381b61719efea1d75ff04c49d70fd0f8ca0dd3845e3c
+# vendor_boot concatenated DTB: bytes=6557509 sha256:af462430d99b4ef07a5ce8c338672259b63765c2121d8cb387fc0d9a767738cb; binder.impl=rust absent
+# vendor_boot ramdisk sha256: 22e68d9c7034b544f96ac83a7e6f775b1845b3880070da052e1975d0acf808d4
+# vendor_dlkm.img sha256: 4ad24dcdd58afc9150e787d2b9ed2c3d0d5069ea5e238a6a893c1f5fbf56cf69
+# system_dlkm.img: bytes=17281024 sha256:e5bd0933a42c562c174815891a3179b7f036da47295889025cc48e78e2f71352
+# system_dlkm fingerprint: Xiaomi/pudding/pudding:16/BQ2A.260225.001-BP2A.250705.008/OS4.0.8.0.XPCCN:user/release-keys
+# system_dlkm build.prop sha256: 4d76211577bcf6c6ac375bc2c9ba7bcfca57590ed04be4810c4098ec46cbb0b4
 # system_dlkm unique release: 6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k
 # system_dlkm modules: order=103 loaded=82 order-sha256:5a1d93ff892637622f8c85ed8f6527868c03ddf734e724dce7bbd24db1dd96de load-sha256:c4eb311fd8a040a6add5dce16c8b7ab332c7e3263aed45205c496d51b0b7b3fa
 # normalized stock modules.order: entries=103 sha256:23542e351835f1dca3b80cbaa975f86d7144a32c329d42efa7b502a8ca5033fb; target module matrix is not frozen
-# stock modules: vendor_boot=466 vendor_dlkm=404 identical-overlap=295 vendor-union=575 system=103 combined=678
+# stock modules: vendor_boot=467 vendor_dlkm=405 identical-overlap=296 vendor-union=576 system=103 combined=679
 # vendor module vermagic: 6.12.69-android16-6-4k SMP preempt mod_unload modversions aarch64
 # system module vermagic: 6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k SMP preempt mod_unload modversions aarch64
 # stock Binder configuration: C Binder/BinderFS built-in; Rust Binder module
 # official-list classification source only, not target baseline: android16-6.12-2026-06_r8 @ 82a2ca6cbee492b7812547877238bc89e4968da4
 # classification qcom symbol list sha256: b2f04ad0a4f6cae89c159f5fb9ce2c853ed83aebcf389c30ada575b5effade73
 # classification xiaomi symbol list sha256: 207cc3d776ab6201a5180d33b60134c12fb314a987aad4fd710742b08dc5c3a6
-# stock module exports sha256: 4e78f2d84b3086f73ba8a406b3d765adc0c807b8c319282b069ce370cc0dceaf
+# stock module exports sha256: c4e4317afb68f6cc1c511384fcae0313452221564272c552846f8fcefc892c1f
 # dlkm AVB hashtrees: vendor_dlkm system_dlkm; AOSP avbtool sha256:a0633a28f085d6236d4ba431961f2b2a3cf56a7e6d024f68a71cbb2fec90b407 libc_musl.so sha256:699e9feb92aef064c9c7b3e383faebae3d7890ede42644fcbc47480e78d568c6
 # extraction tools: fsck.erofs sha256:8e2308fa022c6d20e7ca6ac59634a0755f73269e8614ee0a288749929e111bae unpack_bootimg sha256:06b54dd9a07c5281778e29e234e76f6e3faee8bf0c904a5ef88fdee30eeed12e bsdtar sha256:36419dcf28745e09bc2624687efec451d5df75b57d0b161ba7db3dd7bf1f1cf4
 # import parser: strict ELF64/AArch64 __version_ext_crcs+__version_ext_names; EXTENDED is authoritative and __versions must be its exact short-name projection
 # export/metadata parser: AOSP build-tools kmod sha256:f2a05ab58cd6ff5a3fd05d24895a2971af831ae7789fd2f1ac10203ae4958c1c; exports, name, vermagic and depends
-# import records: vendor=33279 system=5822 hard-total=38861
-# domain residual: vendor=3415 sha256:e370f6bedd1ed12df1dc07dda9c2a617a3a9d8beeff41c4f7fb743844c41aafd; system=1543 sha256:669bcb5efed2e5b33dfb698fb8db9ff81bbfa4f6acab61b14ced076fc120a139
+# import records: vendor=33290 system=5822 hard-total=38872
+# domain residual: vendor=3403 sha256:8df1c2217acb6ca636967e427232920315fd9fe3812bc5837cf0db3c47528f18; system=1543 sha256:669bcb5efed2e5b33dfb698fb8db9ff81bbfa4f6acab61b14ced076fc120a139
 # cross-domain module-name shadows: zram,zsmalloc
 # provider closure: vendor and system are first resolved independently; cross-partition providers=10 sha256:0a5777e0cfedfbeec87bc83116431110316e03d06b97b22800a7d3c10faf1c4c; residual provider must be vmlinux
-# official-list subset: 3441; outside official lists: 649
+# official-list subset: 3436; outside official lists: 642
 # rust_binder exception module: rust_binder.ko sha256:ea5a84225ce1af3c8af7effed891aa91ed879a9d85780d40a31aa79d3fbcd34c
 # rust_binder extended requirements: entries=240 sha256:8a138e97984136d4d3afd5d20e30d4e3437750baaefcc99e34716a00d63d189f
 # rust_binder-requirement	0xf68979ae	RUST_BINDER_LAYOUT
@@ -351,7 +351,7 @@
 # rust_binder-missing	0x7ec472ba	binder_use_rust
 # rust_binder-missing	0x7851be11	unload_binder
 # order: ASCII symbol byte order; data format: 0xCRC<TAB>symbol
-# entries: 4090
+# entries: 4078
 0xc22b4dbc	I_BDEV
 0xe04b6e87	LZ4_compress_default
 0x932edf0d	LZ4_compress_fast
@@ -704,7 +704,6 @@
 0x7c5aa8a7	__tracepoint_android_rvh_set_cpus_allowed_by_task
 0x7c5aa8a7	__tracepoint_android_rvh_set_cpus_allowed_ptr
 0x7c5aa8a7	__tracepoint_android_rvh_set_task_cpu
-0x7c5aa8a7	__tracepoint_android_rvh_shmem_get_folio
 0x7c5aa8a7	__tracepoint_android_rvh_show_max_freq
 0x7c5aa8a7	__tracepoint_android_rvh_swap_read_folio_bdev_sync
 0x7c5aa8a7	__tracepoint_android_rvh_tick_entry
@@ -758,7 +757,6 @@
 0x7c5aa8a7	__tracepoint_android_vh_cpufreq_target
 0x7c5aa8a7	__tracepoint_android_vh_cpuidle_psci_enter
 0x7c5aa8a7	__tracepoint_android_vh_cpuidle_psci_exit
-0x7c5aa8a7	__tracepoint_android_vh_customize_alloc_gfp
 0x7c5aa8a7	__tracepoint_android_vh_direct_reclaim_end
 0x7c5aa8a7	__tracepoint_android_vh_dma_heap_buffer_alloc_lat_end
 0x7c5aa8a7	__tracepoint_android_vh_dma_heap_buffer_alloc_lat_start
@@ -767,7 +765,6 @@
 0x7c5aa8a7	__tracepoint_android_vh_do_new_mount_fc
 0x7c5aa8a7	__tracepoint_android_vh_do_send_sig_info
 0x7c5aa8a7	__tracepoint_android_vh_do_wake_up_sync
-0x7c5aa8a7	__tracepoint_android_vh_drain_all_pages_bypass
 0x7c5aa8a7	__tracepoint_android_vh_dup_task_struct
 0x7c5aa8a7	__tracepoint_android_vh_exit_check
 0x7c5aa8a7	__tracepoint_android_vh_f2fs_file_open
@@ -813,8 +810,6 @@
 0x7c5aa8a7	__tracepoint_android_vh_mem_cgroup_css_online
 0x7c5aa8a7	__tracepoint_android_vh_mem_cgroup_free
 0x7c5aa8a7	__tracepoint_android_vh_meminfo_proc_show
-0x7c5aa8a7	__tracepoint_android_vh_migration_entry_wait_enter
-0x7c5aa8a7	__tracepoint_android_vh_migration_entry_wait_exit
 0x7c5aa8a7	__tracepoint_android_vh_mm_direct_reclaim_end
 0x7c5aa8a7	__tracepoint_android_vh_mm_direct_reclaim_enter
 0x7c5aa8a7	__tracepoint_android_vh_mm_direct_reclaim_exit
@@ -894,7 +889,6 @@
 0x7c5aa8a7	__tracepoint_android_vh_ufs_update_sdev
 0x7c5aa8a7	__tracepoint_android_vh_ufs_update_sysfs
 0x7c5aa8a7	__tracepoint_android_vh_ufs_wait_for_uic_cmd
-0x7c5aa8a7	__tracepoint_android_vh_unreserve_highatomic_bypass
 0x7c5aa8a7	__tracepoint_android_vh_update_topology_flags_workfn
 0x7c5aa8a7	__tracepoint_android_vh_zs_shrinker_adjust
 0x7c5aa8a7	__tracepoint_android_vh_zs_shrinker_bypass
@@ -1180,7 +1174,6 @@
 0xbfbca067	cgroup_rm_cftypes
 0xa6d69d86	cgroup_taskset_first
 0xa6d69d86	cgroup_taskset_next
-0xc284e69d	check_move_unevictable_folios
 0x3804f280	check_zeroed_user
 0x310b6918	class_create
 0x486b1533	class_create_file_ns
@@ -2534,7 +2527,6 @@
 0x89f785b3	kfree_skb_list_reason
 0x18c65e3b	kfree_skb_partial
 0xc00d503b	kill_fasync
-0x2dfe3ca4	kill_pid
 0x7f175992	kimage_voffset
 0x677fd155	kiocb_write_and_wait
 0x53c5fc86	kmalloc_caches
@@ -3269,7 +3261,6 @@
 0x4de165c3	reboot_mode
 0xd272d446	rebuild_sched_domains
 0xd272d446	recalc_sigpending
-0x495f36a2	reclaim_shmem_address_space
 0x1fe87282	refcount_dec_and_mutex_lock
 0xd18ccc09	refcount_dec_if_one
 0xd18ccc09	refcount_dec_not_one
@@ -3591,8 +3582,6 @@
 0xe7e1e8d1	sg_miter_stop
 0xccb2fa6d	sg_nents
 0xc57ccfca	sg_next
-0x16da1ad3	shmem_file_setup
-0xa74248a0	shmem_read_folio_gfp
 0xfc9beebe	shmem_read_mapping_page_gfp
 0x2f5740f5	show_regs
 0x86beea53	shrink_slab
@@ -4410,7 +4399,6 @@
 0x19f1a1df	xhci_sideband_remove_interrupter
 0x3573ed83	xhci_sideband_stop_endpoint
 0x19f1a1df	xhci_sideband_unregister
-0xacaed8a8	zap_page_range_single
 0x11554429	zap_vma_ptes
 0x782d9645	zlib_deflate
 0x43445be5	zlib_deflateEnd

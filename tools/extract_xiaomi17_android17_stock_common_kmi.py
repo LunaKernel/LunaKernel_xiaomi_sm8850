@@ -3,7 +3,6 @@
 
 import argparse
 import hashlib
-import json
 import os
 import re
 import struct
@@ -11,19 +10,18 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 
 from stock_module_exports import render_manifest
 
 
-BOOT_SHA256 = "ce82db197a3c6ef233c86401fc479ae3ca1af7fe906808ad589ff72b30b024f9"
+BOOT_SHA256 = "9f47129b99adf98780fda354321a5d399eca1bea5f1be9fe750ad45f3e2b3725"
 BOOT_KERNEL_SHA256 = "ed9e27aa606772d058684e023fcb2d3dca876505be90227cc8ca5e5d5b95622b"
-VENDOR_BOOT_SHA256 = "c2b4129e36d4ae6a2b45d31a6f23fa580c2a052d7175216cf06963ed03ded309"
-VENDOR_RAMDISK_SHA256 = "d8cb09c088beeda7b6105f28764766f61e1e67ab9abc51dd07607c55902de659"
-VENDOR_DTB_SHA256 = "b59bb8d45d52ad5dd4845721a601fabf355a2349f3e9595fb8a137d48b089bd8"
-VENDOR_DTB_SIZE = 6_557_139
-VENDOR_DLKM_SHA256 = "7fb542586c230e3a1226139d472b705ab3543749eb3acacd1c7ee244eddabf52"
-SYSTEM_DLKM_SHA256 = "7775538c8ff97ebdcb6958d0ce9c9f8eca67ae8d7e8867b45ce5dd701bba5af0"
+VENDOR_BOOT_SHA256 = "2ffed93dcd9f02360bf02ddc3de91e056dcc25aab2ba4c0806423512a08f5bb2"
+VENDOR_RAMDISK_SHA256 = "22e68d9c7034b544f96ac83a7e6f775b1845b3880070da052e1975d0acf808d4"
+VENDOR_DTB_SHA256 = "af462430d99b4ef07a5ce8c338672259b63765c2121d8cb387fc0d9a767738cb"
+VENDOR_DTB_SIZE = 6_557_509
+VENDOR_DLKM_SHA256 = "4ad24dcdd58afc9150e787d2b9ed2c3d0d5069ea5e238a6a893c1f5fbf56cf69"
+SYSTEM_DLKM_SHA256 = "e5bd0933a42c562c174815891a3179b7f036da47295889025cc48e78e2f71352"
 SYSTEM_DLKM_SIZE = 17_281_024
 STOCK_RELEASE = "6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k"
 STOCK_VERMAGIC = "6.12.69-android16-6-4k SMP preempt mod_unload modversions aarch64"
@@ -33,10 +31,10 @@ STOCK_IKCONFIG_SHA256 = "93028d52d32b64536f4e8b19b6df244b5171fa0b95468e01f09ca1a
 STOCK_PROVIDER_SUMMARY = "NETFS_SUPPORT=m RFKILL=m CRYPTO_LIB_ARC4=m CIFS=n BLK_WBT_MQ=n"
 VENDOR_BOOTCONFIG_SHA256 = "bad92331bd65be0207c84a855cb0b9580a504acd89684e3222007b20b683805f"
 
-SYSTEM_BUILD_PROP_SHA256 = "77b0a8e7c17d4720478d381b61719efea1d75ff04c49d70fd0f8ca0dd3845e3c"
+SYSTEM_BUILD_PROP_SHA256 = "4d76211577bcf6c6ac375bc2c9ba7bcfca57590ed04be4810c4098ec46cbb0b4"
 SYSTEM_BUILD_FINGERPRINT = (
     "Xiaomi/pudding/pudding:16/BQ2A.260225.001-BP2A.250705.008/"
-    "OS4.0.6.0.XPCCN:user/release-keys"
+    "OS4.0.8.0.XPCCN:user/release-keys"
 )
 SYSTEM_MODULES_ORDER_SHA256 = "5a1d93ff892637622f8c85ed8f6527868c03ddf734e724dce7bbd24db1dd96de"
 SYSTEM_NORMALIZED_MODULES_ORDER_SHA256 = (
@@ -74,19 +72,19 @@ UNPACK_BOOTIMG_SHA256 = "06b54dd9a07c5281778e29e234e76f6e3faee8bf0c904a5ef88fdee
 BSDTAR_SHA256 = "36419dcf28745e09bc2624687efec451d5df75b57d0b161ba7db3dd7bf1f1cf4"
 EXTRACT_IKCONFIG_SHA256 = "070020a9c5a0b9e6f7e24f5728073e8e62155be49133a9f3f37e8fc19230a9b1"
 
-EXPECTED_VENDOR_DLKM_LOAD_RECORDS = 667
-EXPECTED_RECOVERY_LOAD_RECORDS = 471
-EXPECTED_RECOVERY_LOAD_UNIQUE = 460
-EXPECTED_VENDOR_DLKM_MODULES = 404
-EXPECTED_VENDOR_BOOT_MODULES = 466
-EXPECTED_IDENTICAL_OVERLAP = 295
-EXPECTED_UNION_MODULES = 575
-EXPECTED_REQUIREMENT_RECORDS = 33279
-EXPECTED_REQUIREMENTS = 5692
-EXPECTED_EXPORTS = 4380
-EXPECTED_VENDOR_PROVIDED = 2277
-EXPECTED_VENDOR_COMMON_REQUIRED = 3415
-EXPECTED_VENDOR_COMMON_SHA256 = "e370f6bedd1ed12df1dc07dda9c2a617a3a9d8beeff41c4f7fb743844c41aafd"
+EXPECTED_VENDOR_DLKM_LOAD_RECORDS = 668
+EXPECTED_RECOVERY_LOAD_RECORDS = 472
+EXPECTED_RECOVERY_LOAD_UNIQUE = 461
+EXPECTED_VENDOR_DLKM_MODULES = 405
+EXPECTED_VENDOR_BOOT_MODULES = 467
+EXPECTED_IDENTICAL_OVERLAP = 296
+EXPECTED_UNION_MODULES = 576
+EXPECTED_REQUIREMENT_RECORDS = 33290
+EXPECTED_REQUIREMENTS = 5682
+EXPECTED_EXPORTS = 4382
+EXPECTED_VENDOR_PROVIDED = 2279
+EXPECTED_VENDOR_COMMON_REQUIRED = 3403
+EXPECTED_VENDOR_COMMON_SHA256 = "8df1c2217acb6ca636967e427232920315fd9fe3812bc5837cf0db3c47528f18"
 
 EXPECTED_SYSTEM_MODULES = 103
 EXPECTED_SYSTEM_LOADED_MODULES = 82
@@ -98,17 +96,17 @@ EXPECTED_SYSTEM_HARD_REQUIREMENTS = 1839
 EXPECTED_SYSTEM_PROVIDED = 296
 EXPECTED_SYSTEM_COMMON_REQUIRED = 1543
 EXPECTED_SYSTEM_COMMON_SHA256 = "669bcb5efed2e5b33dfb698fb8db9ff81bbfa4f6acab61b14ced076fc120a139"
-EXPECTED_COMBINED_MODULES = 678
-EXPECTED_COMBINED_REQUIREMENT_RECORDS = 38861
-EXPECTED_COMBINED_EXPORTS = 4850
-EXPECTED_DOMAIN_COMMON_REQUIRED = 4100
+EXPECTED_COMBINED_MODULES = 679
+EXPECTED_COMBINED_REQUIREMENT_RECORDS = 38872
+EXPECTED_COMBINED_EXPORTS = 4852
+EXPECTED_DOMAIN_COMMON_REQUIRED = 4088
 EXPECTED_CROSS_DOMAIN_PROVIDED = 10
 EXPECTED_CROSS_DOMAIN_PROVIDED_SHA256 = (
     "0a5777e0cfedfbeec87bc83116431110316e03d06b97b22800a7d3c10faf1c4c"
 )
 EXPECTED_CROSS_DOMAIN_MODULE_NAMES = frozenset({"zram", "zsmalloc"})
-EXPECTED_COMBINED_COMMON_REQUIRED = 4090
-EXPECTED_COMBINED_OFFICIAL_SUBSET = 3441
+EXPECTED_COMBINED_COMMON_REQUIRED = 4078
+EXPECTED_COMBINED_OFFICIAL_SUBSET = 3436
 
 SAFE_ENV = {
     "GIT_CONFIG_COUNT": "1",
@@ -543,9 +541,9 @@ def system_module_files(root: Path) -> tuple[dict[str, Path], Path]:
     return flattened, release_root
 
 
-def verify_system_properties(root: Path, expected_sha256: str, expected_fingerprint: str) -> str:
+def verify_system_properties(root: Path) -> str:
     path = root / "etc/build.prop"
-    checked_file(path, expected_sha256, "system_dlkm build.prop")
+    checked_file(path, SYSTEM_BUILD_PROP_SHA256, "system_dlkm build.prop")
     properties: dict[str, str] = {}
     for line_number, line in enumerate(path.read_text(encoding="ascii").splitlines(), 1):
         if not line or line.startswith("#"):
@@ -555,7 +553,7 @@ def verify_system_properties(root: Path, expected_sha256: str, expected_fingerpr
             die(f"malformed system_dlkm build.prop line {line_number}")
         properties[key] = value
     fingerprint = properties.get("ro.system_dlkm.build.fingerprint")
-    if fingerprint != expected_fingerprint:
+    if fingerprint != SYSTEM_BUILD_FINGERPRINT:
         die(f"unexpected system_dlkm fingerprint: {fingerprint!r}")
     return fingerprint
 
@@ -621,43 +619,6 @@ def prove_module_providers(
     return provided
 
 
-# Only target-specific identities and closure counts may be overridden; tool,
-# classification and Rust Binder replacement pins are common to both OTAs.
-PROFILE_KEYS = """
-BOOT_SHA256 VENDOR_BOOT_SHA256 VENDOR_DLKM_SHA256 SYSTEM_DLKM_SHA256
-VENDOR_RAMDISK_SHA256 VENDOR_DTB_SHA256 VENDOR_DTB_SIZE VENDOR_BOOTCONFIG_SHA256
-SYSTEM_BUILD_PROP_SHA256 SYSTEM_BUILD_FINGERPRINT
-EXPECTED_VENDOR_DLKM_LOAD_RECORDS EXPECTED_RECOVERY_LOAD_RECORDS EXPECTED_RECOVERY_LOAD_UNIQUE
-EXPECTED_VENDOR_DLKM_MODULES EXPECTED_VENDOR_BOOT_MODULES EXPECTED_IDENTICAL_OVERLAP EXPECTED_UNION_MODULES
-EXPECTED_REQUIREMENT_RECORDS EXPECTED_REQUIREMENTS EXPECTED_EXPORTS EXPECTED_VENDOR_PROVIDED
-EXPECTED_VENDOR_COMMON_REQUIRED EXPECTED_VENDOR_COMMON_SHA256 EXPECTED_COMBINED_MODULES
-EXPECTED_COMBINED_REQUIREMENT_RECORDS EXPECTED_COMBINED_EXPORTS EXPECTED_DOMAIN_COMMON_REQUIRED
-EXPECTED_CROSS_DOMAIN_PROVIDED EXPECTED_CROSS_DOMAIN_PROVIDED_SHA256
-EXPECTED_COMBINED_COMMON_REQUIRED EXPECTED_COMBINED_OFFICIAL_SUBSET
-""".split()
-
-
-def ota_profile(ota: str) -> SimpleNamespace:
-    values = {key: globals()[key] for key in PROFILE_KEYS}
-    if ota == "os4.0.8.0":
-        path = Path(__file__).resolve().parents[1] / "abi/os4.0.8.0-admission.json"
-        overrides = json.loads(path.read_text(encoding="utf-8"))["extractor_overrides"]
-        images = {"BOOT_SHA256", "VENDOR_BOOT_SHA256", "VENDOR_DLKM_SHA256", "SYSTEM_DLKM_SHA256"}
-        if not isinstance(overrides, dict) or not images <= overrides.keys() <= values.keys():
-            die("invalid OTA admission keys or missing source image digests")
-        for key, value in overrides.items():
-            if type(value) is not type(values[key]):
-                die(f"invalid OTA admission type: {key}")
-            if key.endswith("SHA256") and not re.fullmatch(r"[a-f0-9]{64}", value):
-                die(f"invalid OTA admission digest: {key}")
-            if isinstance(value, int) and value < 0:
-                die(f"invalid OTA admission count: {key}")
-            values[key] = value
-    elif ota != "os4.0.6.0":
-        die(f"unsupported OTA {ota}")
-    return SimpleNamespace(**values)
-
-
 def default_extract_ikconfig() -> Path:
     root = Path(__file__).resolve().parents[1]
     dirs = [line.removeprefix("COMMON_SOURCE_DIR=") for line in (root / ".env").read_text().splitlines()
@@ -670,11 +631,12 @@ def default_extract_ikconfig() -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--ota", choices=("os4.0.6.0", "os4.0.8.0"), default="os4.0.6.0")
-    parser.add_argument("--boot-image", type=Path)
-    parser.add_argument("--vendor-boot-image", type=Path)
-    parser.add_argument("--vendor-dlkm-image", type=Path)
-    parser.add_argument("--system-dlkm-image", type=Path)
+    evidence = Path("evidence/os4.0.8.0")
+    parser.add_argument("--boot-image", type=Path, default=evidence / "boot.img")
+    parser.add_argument("--vendor-boot-image", type=Path, default=evidence / "vendor_boot.img")
+    parser.add_argument("--vendor-dlkm-image", type=Path, default=evidence / "vendor_dlkm.img")
+    parser.add_argument("--system-dlkm-image", type=Path,
+                        default=Path("work/cache/downloads/ota/os4.0.8.0/system_dlkm.img"))
     parser.add_argument(
         "--common-repo",
         type=Path,
@@ -696,12 +658,6 @@ def main() -> None:
                         help="write the stock module export-owner manifest from the same extraction")
     args = parser.parse_args()
     args.extract_ikconfig = args.extract_ikconfig or default_extract_ikconfig()
-    ota = ota_profile(args.ota)
-    evidence = Path("evidence") / args.ota
-    args.boot_image = args.boot_image or evidence / "boot.img"
-    args.vendor_boot_image = args.vendor_boot_image or evidence / "vendor_boot.img"
-    args.vendor_dlkm_image = args.vendor_dlkm_image or evidence / "vendor_dlkm.img"
-    args.system_dlkm_image = args.system_dlkm_image or Path("work/cache/downloads/ota") / args.ota / "system_dlkm.img"
 
     for output in (args.output, args.module_exports_output):
         if output is not None and (output.exists() or output.is_symlink()):
@@ -709,10 +665,10 @@ def main() -> None:
     if args.module_exports_output and args.module_exports_output.resolve() == args.output.resolve():
         die("the ABI and module export manifests must use separate output paths")
     for path, expected, label in (
-        (args.boot_image, ota.BOOT_SHA256, "boot.img"),
-        (args.vendor_boot_image, ota.VENDOR_BOOT_SHA256, "vendor_boot.img"),
-        (args.vendor_dlkm_image, ota.VENDOR_DLKM_SHA256, "vendor_dlkm.img"),
-        (args.system_dlkm_image, ota.SYSTEM_DLKM_SHA256, "system_dlkm.img"),
+        (args.boot_image, BOOT_SHA256, "boot.img"),
+        (args.vendor_boot_image, VENDOR_BOOT_SHA256, "vendor_boot.img"),
+        (args.vendor_dlkm_image, VENDOR_DLKM_SHA256, "vendor_dlkm.img"),
+        (args.system_dlkm_image, SYSTEM_DLKM_SHA256, "system_dlkm.img"),
         (args.fsck_erofs, FSCK_EROFS_SHA256, "fsck.erofs"),
         (args.kmod, KMOD_SHA256, "AOSP build-tools kmod"),
         (args.unpack_bootimg, UNPACK_BOOTIMG_SHA256, "AOSP unpack_bootimg"),
@@ -795,7 +751,7 @@ def main() -> None:
                 str(args.system_dlkm_image),
             ]
         )
-        system_fingerprint = verify_system_properties(system_root, ota.SYSTEM_BUILD_PROP_SHA256, ota.SYSTEM_BUILD_FINGERPRINT)
+        system_fingerprint = verify_system_properties(system_root)
         system_modules, system_release_root = system_module_files(system_root)
 
         unpacked_boot = temporary_path / "vendor_boot"
@@ -804,33 +760,33 @@ def main() -> None:
         if extracted_names != {"bootconfig", "dtb", "vendor_ramdisk00"}:
             die(f"unexpected vendor_boot extraction: {sorted(extracted_names)}")
         bootconfig = unpacked_boot / "bootconfig"
-        checked_file(bootconfig, ota.VENDOR_BOOTCONFIG_SHA256, "vendor_boot bootconfig")
+        checked_file(bootconfig, VENDOR_BOOTCONFIG_SHA256, "vendor_boot bootconfig")
         bootconfig_text = bootconfig.read_text(encoding="ascii")
         if any(word == "binder.impl=rust" for word in bootconfig_text.split()):
             die("stock bootconfig selects Rust Binder")
         dtb = unpacked_boot / "dtb"
-        checked_file(dtb, ota.VENDOR_DTB_SHA256, "vendor_boot concatenated DTB")
-        if dtb.stat().st_size != ota.VENDOR_DTB_SIZE:
+        checked_file(dtb, VENDOR_DTB_SHA256, "vendor_boot concatenated DTB")
+        if dtb.stat().st_size != VENDOR_DTB_SIZE:
             die(f"unexpected vendor_boot concatenated DTB size: {dtb.stat().st_size}")
         if b"binder.impl=rust" in dtb.read_bytes():
             die("stock vendor_boot DTB selects Rust Binder")
         vendor_ramdisk = unpacked_boot / "vendor_ramdisk00"
-        checked_file(vendor_ramdisk, ota.VENDOR_RAMDISK_SHA256, "vendor_boot ramdisk")
+        checked_file(vendor_ramdisk, VENDOR_RAMDISK_SHA256, "vendor_boot ramdisk")
         boot_root = temporary_path / "vendor_boot_ramdisk"
         boot_root.mkdir()
         run([str(args.bsdtar), "-xf", str(vendor_ramdisk), "-C", str(boot_root), "lib/modules"])
 
-        dlkm_modules = module_files(dlkm_root, ota.EXPECTED_VENDOR_DLKM_MODULES, "vendor_dlkm")
-        boot_modules = module_files(boot_root, ota.EXPECTED_VENDOR_BOOT_MODULES, "vendor_boot")
+        dlkm_modules = module_files(dlkm_root, EXPECTED_VENDOR_DLKM_MODULES, "vendor_dlkm")
+        boot_modules = module_files(boot_root, EXPECTED_VENDOR_BOOT_MODULES, "vendor_boot")
         overlap = set(dlkm_modules) & set(boot_modules)
-        if len(overlap) != ota.EXPECTED_IDENTICAL_OVERLAP:
+        if len(overlap) != EXPECTED_IDENTICAL_OVERLAP:
             die(f"unexpected vendor module overlap: {len(overlap)}")
         for name in overlap:
             if sha256_file(dlkm_modules[name]) != sha256_file(boot_modules[name]):
                 die(f"vendor module differs between images: {name}")
         vendor_modules = dict(boot_modules)
         vendor_modules.update(dlkm_modules)
-        if len(vendor_modules) != ota.EXPECTED_UNION_MODULES:
+        if len(vendor_modules) != EXPECTED_UNION_MODULES:
             die(f"unexpected unique vendor module count: {len(vendor_modules)}")
 
         vendor_dep_maps = [
@@ -843,9 +799,9 @@ def main() -> None:
                 parse_modules_dep(boot_root, set(boot_modules), "vendor_boot"),
             ),
         ]
-        checked_load_file(dlkm_root, "modules.load", set(dlkm_modules), ota.EXPECTED_VENDOR_DLKM_LOAD_RECORDS, ota.EXPECTED_VENDOR_DLKM_MODULES)
+        checked_load_file(dlkm_root, "modules.load", set(dlkm_modules), EXPECTED_VENDOR_DLKM_LOAD_RECORDS, EXPECTED_VENDOR_DLKM_MODULES)
         checked_load_file(boot_root, "modules.load", set(boot_modules), 175, 172)
-        checked_load_file(boot_root, "modules.load.recovery", set(boot_modules), ota.EXPECTED_RECOVERY_LOAD_RECORDS, ota.EXPECTED_RECOVERY_LOAD_UNIQUE)
+        checked_load_file(boot_root, "modules.load.recovery", set(boot_modules), EXPECTED_RECOVERY_LOAD_RECORDS, EXPECTED_RECOVERY_LOAD_UNIQUE)
 
         flatten_root = system_root / "flatten/lib/modules"
         checked_file(
@@ -890,7 +846,7 @@ def main() -> None:
             **{("vendor", name): path for name, path in vendor_modules.items()},
             **{("system", name): path for name, path in system_modules.items()},
         }
-        if len(modules) != ota.EXPECTED_COMBINED_MODULES:
+        if len(modules) != EXPECTED_COMBINED_MODULES:
             die(f"unexpected combined stock module count: {len(modules)}")
 
         vermagics = {"vendor": set(), "system": set()}
@@ -955,8 +911,8 @@ def main() -> None:
         if vermagics["system"] != {STOCK_SYSTEM_VERMAGIC}:
             die(f"unexpected system vermagic set: {sorted(vermagics['system'])}")
         if (
-            domain_requirement_records["vendor"] != ota.EXPECTED_REQUIREMENT_RECORDS
-            or len(domain_requirements["vendor"]) != ota.EXPECTED_REQUIREMENTS
+            domain_requirement_records["vendor"] != EXPECTED_REQUIREMENT_RECORDS
+            or len(domain_requirements["vendor"]) != EXPECTED_REQUIREMENTS
         ):
             die(
                 "vendor requirement snapshot changed: "
@@ -978,7 +934,7 @@ def main() -> None:
             or domain_requirement_records["vendor"]
             + domain_requirement_records["system"]
             - len(rust_binder_requirements)
-            != ota.EXPECTED_COMBINED_REQUIREMENT_RECORDS
+            != EXPECTED_COMBINED_REQUIREMENT_RECORDS
         ):
             die("combined hard requirement record count changed")
         system_all_requirements: dict[str, set[int]] = defaultdict(set)
@@ -991,13 +947,13 @@ def main() -> None:
             or any(len(values) != 1 for values in system_all_requirements.values())
         ):
             die("complete system requirement snapshot changed")
-        if len(domain_exports["vendor"]) != ota.EXPECTED_EXPORTS:
+        if len(domain_exports["vendor"]) != EXPECTED_EXPORTS:
             die(f"vendor export snapshot changed: {len(domain_exports['vendor'])}")
         if len(domain_exports["system"]) != EXPECTED_SYSTEM_EXPORTS:
             die(f"system export snapshot changed: {len(domain_exports['system'])}")
         if (
             len(set(domain_exports["vendor"]) | set(domain_exports["system"]))
-            != ota.EXPECTED_COMBINED_EXPORTS
+            != EXPECTED_COMBINED_EXPORTS
         ):
             die("combined export-name snapshot changed")
         if any(len(values) != 1 for values in domain_requirements["vendor"].values()):
@@ -1023,7 +979,7 @@ def main() -> None:
             vendor_dep_maps,
             "vendor",
         )
-        if len(vendor_provided) != ota.EXPECTED_VENDOR_PROVIDED:
+        if len(vendor_provided) != EXPECTED_VENDOR_PROVIDED:
             die(f"vendor-provided symbol count changed: {len(vendor_provided)}")
         system_provided = prove_module_providers(
             domain_requirements["system"],
@@ -1049,7 +1005,7 @@ def main() -> None:
                 f"0x{crc:08x}\t{symbol}\n".encode("ascii") for symbol, crc in records
             )
             expected_count, expected_sha256 = {
-                "vendor": (ota.EXPECTED_VENDOR_COMMON_REQUIRED, ota.EXPECTED_VENDOR_COMMON_SHA256),
+                "vendor": (EXPECTED_VENDOR_COMMON_REQUIRED, EXPECTED_VENDOR_COMMON_SHA256),
                 "system": (EXPECTED_SYSTEM_COMMON_REQUIRED, EXPECTED_SYSTEM_COMMON_SHA256),
             }[domain]
             if len(records) != expected_count or sha256_bytes(body) != expected_sha256:
@@ -1068,7 +1024,7 @@ def main() -> None:
                 if symbol in domain_common:
                     owners |= domain_common[symbol][1]
                 domain_common[symbol] = (crc, owners)
-        if len(domain_common) != ota.EXPECTED_DOMAIN_COMMON_REQUIRED:
+        if len(domain_common) != EXPECTED_DOMAIN_COMMON_REQUIRED:
             die(f"domain common requirement count changed: {len(domain_common)}")
 
         all_export_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
@@ -1112,8 +1068,8 @@ def main() -> None:
             for symbol, provider in sorted(cross_providers.items())
         )
         if (
-            len(cross_providers) != ota.EXPECTED_CROSS_DOMAIN_PROVIDED
-            or sha256_bytes(cross_body) != ota.EXPECTED_CROSS_DOMAIN_PROVIDED_SHA256
+            len(cross_providers) != EXPECTED_CROSS_DOMAIN_PROVIDED
+            or sha256_bytes(cross_body) != EXPECTED_CROSS_DOMAIN_PROVIDED_SHA256
         ):
             die(
                 "cross-domain provider snapshot changed: "
@@ -1125,10 +1081,10 @@ def main() -> None:
             for symbol, (crc, _owners) in sorted(domain_common.items())
             if symbol not in cross_providers
         ]
-        if len(common_required) != ota.EXPECTED_COMBINED_COMMON_REQUIRED:
+        if len(common_required) != EXPECTED_COMBINED_COMMON_REQUIRED:
             die(f"stock-required vmlinux KMI count changed: {len(common_required)}")
         official_subset = sum(symbol in official_union for symbol, _ in common_required)
-        if official_subset != ota.EXPECTED_COMBINED_OFFICIAL_SUBSET:
+        if official_subset != EXPECTED_COMBINED_OFFICIAL_SUBSET:
             die(f"stock-required official-list subset changed: {official_subset}")
 
         if sha256_file(system_modules[RUST_BINDER_MODULE]) != RUST_BINDER_SHA256:
@@ -1205,35 +1161,35 @@ def main() -> None:
         for symbol, crc in rust_records
     )
     stock_exports = render_manifest({
-        "boot": ota.BOOT_SHA256, "vendor_boot": ota.VENDOR_BOOT_SHA256,
-        "vendor_dlkm": ota.VENDOR_DLKM_SHA256, "system_dlkm": ota.SYSTEM_DLKM_SHA256,
+        "boot": BOOT_SHA256, "vendor_boot": VENDOR_BOOT_SHA256,
+        "vendor_dlkm": VENDOR_DLKM_SHA256, "system_dlkm": SYSTEM_DLKM_SHA256,
     }, all_export_owners)
     header = (
         "# Luna Kernel Xiaomi 17 Android 17 stock-common ABI evidence v5\n"
-        f"# boot.img sha256: {ota.BOOT_SHA256}\n"
+        f"# boot.img sha256: {BOOT_SHA256}\n"
         f"# boot kernel Image sha256: {kernel_digest}\n"
         f"# stock kernel release: {STOCK_RELEASE}\n"
         f"# stock IKCONFIG: lines={STOCK_IKCONFIG_LINES} sha256:{STOCK_IKCONFIG_SHA256}\n"
         f"# stock common providers: {STOCK_PROVIDER_SUMMARY}\n"
-        f"# vendor_boot.img sha256: {ota.VENDOR_BOOT_SHA256}\n"
-        f"# vendor_boot bootconfig sha256: {ota.VENDOR_BOOTCONFIG_SHA256}; binder.impl=rust absent\n"
-        f"# vendor_boot concatenated DTB: bytes={ota.VENDOR_DTB_SIZE} sha256:{ota.VENDOR_DTB_SHA256}; "
+        f"# vendor_boot.img sha256: {VENDOR_BOOT_SHA256}\n"
+        f"# vendor_boot bootconfig sha256: {VENDOR_BOOTCONFIG_SHA256}; binder.impl=rust absent\n"
+        f"# vendor_boot concatenated DTB: bytes={VENDOR_DTB_SIZE} sha256:{VENDOR_DTB_SHA256}; "
         "binder.impl=rust absent\n"
-        f"# vendor_boot ramdisk sha256: {ota.VENDOR_RAMDISK_SHA256}\n"
-        f"# vendor_dlkm.img sha256: {ota.VENDOR_DLKM_SHA256}\n"
-        f"# system_dlkm.img: bytes={SYSTEM_DLKM_SIZE} sha256:{ota.SYSTEM_DLKM_SHA256}\n"
+        f"# vendor_boot ramdisk sha256: {VENDOR_RAMDISK_SHA256}\n"
+        f"# vendor_dlkm.img sha256: {VENDOR_DLKM_SHA256}\n"
+        f"# system_dlkm.img: bytes={SYSTEM_DLKM_SIZE} sha256:{SYSTEM_DLKM_SHA256}\n"
         f"# system_dlkm fingerprint: {system_fingerprint}\n"
-        f"# system_dlkm build.prop sha256: {ota.SYSTEM_BUILD_PROP_SHA256}\n"
+        f"# system_dlkm build.prop sha256: {SYSTEM_BUILD_PROP_SHA256}\n"
         f"# system_dlkm unique release: {STOCK_RELEASE}\n"
         f"# system_dlkm modules: order={EXPECTED_SYSTEM_MODULES} loaded={EXPECTED_SYSTEM_LOADED_MODULES} "
         f"order-sha256:{SYSTEM_MODULES_ORDER_SHA256} load-sha256:{SYSTEM_MODULES_LOAD_SHA256}\n"
         f"# normalized stock modules.order: entries={EXPECTED_SYSTEM_MODULES} "
         f"sha256:{SYSTEM_NORMALIZED_MODULES_ORDER_SHA256}; target module matrix is not frozen\n"
-        f"# stock modules: vendor_boot={ota.EXPECTED_VENDOR_BOOT_MODULES} "
-        f"vendor_dlkm={ota.EXPECTED_VENDOR_DLKM_MODULES} "
-        f"identical-overlap={ota.EXPECTED_IDENTICAL_OVERLAP} "
-        f"vendor-union={ota.EXPECTED_UNION_MODULES} system={EXPECTED_SYSTEM_MODULES} "
-        f"combined={ota.EXPECTED_COMBINED_MODULES}\n"
+        f"# stock modules: vendor_boot={EXPECTED_VENDOR_BOOT_MODULES} "
+        f"vendor_dlkm={EXPECTED_VENDOR_DLKM_MODULES} "
+        f"identical-overlap={EXPECTED_IDENTICAL_OVERLAP} "
+        f"vendor-union={EXPECTED_UNION_MODULES} system={EXPECTED_SYSTEM_MODULES} "
+        f"combined={EXPECTED_COMBINED_MODULES}\n"
         f"# vendor module vermagic: {STOCK_VERMAGIC}\n"
         f"# system module vermagic: {STOCK_SYSTEM_VERMAGIC}\n"
         "# stock Binder configuration: C Binder/BinderFS built-in; Rust Binder module\n"
@@ -1246,17 +1202,17 @@ def main() -> None:
         "# import parser: strict ELF64/AArch64 __version_ext_crcs+__version_ext_names; "
         "EXTENDED is authoritative and __versions must be its exact short-name projection\n"
         f"# export/metadata parser: AOSP build-tools kmod sha256:{KMOD_SHA256}; exports, name, vermagic and depends\n"
-        f"# import records: vendor={ota.EXPECTED_REQUIREMENT_RECORDS} system={EXPECTED_SYSTEM_REQUIREMENT_RECORDS} "
-        f"hard-total={ota.EXPECTED_COMBINED_REQUIREMENT_RECORDS}\n"
-        f"# domain residual: vendor={ota.EXPECTED_VENDOR_COMMON_REQUIRED} "
-        f"sha256:{ota.EXPECTED_VENDOR_COMMON_SHA256}; system={EXPECTED_SYSTEM_COMMON_REQUIRED} "
+        f"# import records: vendor={EXPECTED_REQUIREMENT_RECORDS} system={EXPECTED_SYSTEM_REQUIREMENT_RECORDS} "
+        f"hard-total={EXPECTED_COMBINED_REQUIREMENT_RECORDS}\n"
+        f"# domain residual: vendor={EXPECTED_VENDOR_COMMON_REQUIRED} "
+        f"sha256:{EXPECTED_VENDOR_COMMON_SHA256}; system={EXPECTED_SYSTEM_COMMON_REQUIRED} "
         f"sha256:{EXPECTED_SYSTEM_COMMON_SHA256}\n"
         f"# cross-domain module-name shadows: {','.join(sorted(EXPECTED_CROSS_DOMAIN_MODULE_NAMES))}\n"
         "# provider closure: vendor and system are first resolved independently; "
-        f"cross-partition providers={ota.EXPECTED_CROSS_DOMAIN_PROVIDED} "
-        f"sha256:{ota.EXPECTED_CROSS_DOMAIN_PROVIDED_SHA256}; residual provider must be vmlinux\n"
-        f"# official-list subset: {ota.EXPECTED_COMBINED_OFFICIAL_SUBSET}; outside official lists: "
-        f"{ota.EXPECTED_COMBINED_COMMON_REQUIRED - ota.EXPECTED_COMBINED_OFFICIAL_SUBSET}\n"
+        f"cross-partition providers={EXPECTED_CROSS_DOMAIN_PROVIDED} "
+        f"sha256:{EXPECTED_CROSS_DOMAIN_PROVIDED_SHA256}; residual provider must be vmlinux\n"
+        f"# official-list subset: {EXPECTED_COMBINED_OFFICIAL_SUBSET}; outside official lists: "
+        f"{EXPECTED_COMBINED_COMMON_REQUIRED - EXPECTED_COMBINED_OFFICIAL_SUBSET}\n"
         f"# rust_binder exception module: {RUST_BINDER_MODULE} sha256:{RUST_BINDER_SHA256}\n"
         f"# rust_binder extended requirements: entries={RUST_BINDER_REQUIREMENTS} "
         f"sha256:{RUST_BINDER_REQUIREMENTS_SHA256}\n"
@@ -1268,7 +1224,7 @@ def main() -> None:
         "and module_blacklist=rust_binder; this exception must never cover another module or CRC mismatch\n"
         f"{rust_gap_comments}"
         "# order: ASCII symbol byte order; data format: 0xCRC<TAB>symbol\n"
-        f"# entries: {ota.EXPECTED_COMBINED_COMMON_REQUIRED}\n"
+        f"# entries: {EXPECTED_COMBINED_COMMON_REQUIRED}\n"
     )
     body = "".join(f"0x{crc:08x}\t{symbol}\n" for symbol, crc in common_required)
     if args.module_exports_output is not None:

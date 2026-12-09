@@ -45,7 +45,7 @@
 2. 按[依赖仓 README](https://github.com/LunaKernel/ci-dependencies#readme)用 Linux LF 检出完成官方来源审计、组装和摘要校验；只变回移包时复用未变的工具链、AK3 和 OTA 资产。
 3. 用完整 `patches/patch.sh` 和 `patches/patch_external.sh` 在干净消费者环境验证包摘要、manifest 与 `COMMON_COMMIT` 绑定、应用幂等、撤销、重放和最终差异。
 4. 发布新依赖后，将真实 URL、归档摘要、安装树摘要以及包内原始 `provenance.json` 的 `CI_TOOLCHAIN_PROVENANCE_SHA256` 回填主仓 `.env`；运行 `patches/init.sh` 验证固定输入能完成初始化。旧本地工具链若缺凭据，可从已核验摘要的原归档取出 `provenance.json` 放在安装目录旁，命名为 `<工具链目录名>.provenance.json` 后重试；不必重装，不以本机生成的清单代替。common 改变时必须重新制作绑定包。合入前回填 `BACKPORT_BUNDLE_URL`、`BACKPORT_BUNDLE_SHA256`、`BACKPORT_BUNDLE_MANIFEST_SHA256`，在无该包下载及解包缓存的检出中跑通 `init`；预置本地包只算候选验证。
-5. 更新 OTA 时，先用同包四镜像重建两份绑定的模块清单，与候选 Image 对照必要 tuple、内置替代及模块同名导出。`OS4.0.8.0.XPCCNXM` 的[候选参数](../abi/os4.0.8.0-admission.json)仅供提取器 `--ota os4.0.8.0` 使用，重建时写到新目录，不覆盖当前清单。候选验证不改变默认基线；只有固定镜像已发布且干净 runner 可按 URL 和摘要取得后，才一并切换镜像、清单、构建及下载端 pin 和交付通知里的 OTA 身份。
+5. 更新 OTA 时，用同包四镜像重建两份模块清单，对照待交付 Image 的必要 tuple、内置替代及模块同名导出。依赖仓只发布变更的镜像；确认干净 runner 可按固定 URL、大小和 SHA-256 取得后，一并替换两份清单、提取器、构建与下载端 pin 及通知中的 OTA 身份。只维护一个静态目标，旧镜像留在原 Release，不另备份；历史实机验收仍按当时的 OTA 和 Image 记录。
 6. 完成文档与清单后运行 `git diff --check` 和 `bash tools/ci/check.sh`；制作工具变化时再运行依赖仓的轻量检查。
 
 ## 6. CI、交付与验收

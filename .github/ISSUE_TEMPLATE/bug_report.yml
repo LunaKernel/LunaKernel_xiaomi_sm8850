@@ -18,7 +18,7 @@ body:
     id: rom
     attributes:
       label: ROM
-      placeholder: 完整系统版本，例如 OS4.0.6.0.XPCCNXM
+      placeholder: 设置中显示的完整系统版本（含地区后缀）
     validations:
       required: true
   - type: textarea

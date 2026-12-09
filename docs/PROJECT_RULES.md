@@ -4,7 +4,7 @@
 
 ## 1. 项目与基线
 
-目标是小米 17（`pudding`）HyperOS 4 / Android 17，固定 OTA 为 `OS4.0.6.0.XPCCNXM`。三种来源各有用途：
+目标是小米 17（`pudding`）HyperOS 4 / Android 17，当前静态兼容性检查仅针对 `OS4.0.8.0.XPCCNXM`。三种来源各有用途：
 
 | 来源 | 用途 |
 | --- | --- |

@@ -54,7 +54,7 @@ class RunBuildTests(unittest.TestCase):
         archive = self.root / f'work/cache/downloads/ci-dependencies/{AK3_SHA}.tar'
         archive.parent.mkdir(parents=True)
         archive.write_bytes(AK3_ARCHIVE)
-        image = self.root / "work/cache/downloads/ota/os4.0.6.0/system_dlkm.img"
+        image = self.root / "work/cache/downloads/ota/os4.0.8.0/system_dlkm.img"
         image.parent.mkdir(parents=True)
         image.write_bytes(b"public CI input fixture\n")
         # 只生成公开测试 pin，不读取项目真实 .env 或实际镜像。
@@ -227,7 +227,7 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.assertIn("core.filemode=false", config)
 
     def test_repo_input_check_is_early_and_does_not_require_downloaded_image(self):
-        (self.root / 'work/cache/downloads/ota/os4.0.6.0/system_dlkm.img').unlink()
+        (self.root / 'work/cache/downloads/ota/os4.0.8.0/system_dlkm.img').unlink()
         for step in ('check-input', 'metadata'):
             self.assertEqual(self.run_step(step, MOCK_STOCK_INPUT_RC='6').returncode, 6)
             self.assert_success(self.run_step(step))
@@ -358,7 +358,7 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
             'work/tools/magisk/v31.1/Magisk-v31.1.apk',
             'work/tools/anykernel3/' + 'b' * 40 + '/busybox-arm64',
             'work/cache/downloads/ci-dependencies/' + AK3_SHA + '.tar',
-            'work/cache/downloads/ota/os4.0.6.0/system_dlkm.img',
+            'work/cache/downloads/ota/os4.0.8.0/system_dlkm.img',
         ])
         self.assertEqual(output["backports_key"], "luna-backports-v1-ubuntu24-x64-" + "1" * 64)
         self.assertRegex(output["toolchain_key"], r'^luna-toolchain-v2-ubuntu24-x64-[0-9a-f]{64}$')
@@ -604,7 +604,7 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
         self.commit_fixture_change(".env", "\nKSU_MANAGER_APK_NAME=" + manager +
                                    "\nKSU_MANAGER_APK_SHA256=" + hashlib.sha256(b"apk fixture").hexdigest() +
                                    "\nANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT="
-                                   "Xiaomi/pudding/pudding:16/build/OS4.0.6.0.XPCCN:user/release-keys\n")
+                                   "Xiaomi/pudding/pudding:16/build/OS4.0.8.0.XPCCN:user/release-keys\n")
         commit = self.env["GITHUB_SHA"]
         stem = f"luna-xiaomi17-g{commit[:8]}-20261108"
         build_id = stem + "-1200"

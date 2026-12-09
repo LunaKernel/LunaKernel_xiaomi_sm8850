@@ -34,7 +34,7 @@ class NotifyTests(unittest.TestCase):
             "KSU_MANAGER_APK_NAME": self.manager,
             "KSU_MANAGER_APK_SHA256": notify.release_artifacts.sha256(self.root / self.apk),
             "ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT":
-                "Xiaomi/pudding/pudding:16/build/OS4.0.6.0.XPCCN:user/release-keys",
+                "Xiaomi/pudding/pudding:16/build/OS4.0.8.0.XPCCN:user/release-keys",
             "TG_BOT_TOKEN": "123456:test_token_never_used_on_network",
             "CHAT_ID": "-1001234567890",
         }
@@ -90,6 +90,11 @@ class NotifyTests(unittest.TestCase):
 
     def test_corrupt_second_file_stops_before_first_send(self):
         (self.root / self.apk).write_bytes(b"corrupt")
+        self.assert_local_failure()
+
+    def test_other_ota_fingerprint_stops_before_send(self):
+        os.environ["ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT"] = (
+            "Xiaomi/pudding/pudding:16/build/OS4.0.6.0.XPCCN:user/release-keys")
         self.assert_local_failure()
 
     def test_official_apk_pin_is_checked(self):
