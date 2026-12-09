@@ -11,6 +11,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import extract_xiaomi17_android17_stock_common_kmi as stock
 
 
+class StockIkconfigTests(unittest.TestCase):
+    def test_cli_checks_pinned_checkout_or_explicit_tool(self):
+        check = stock.checked_file
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / '.env'
+            config.write_text('COMMON_SOURCE_DIR=sources/next-release\n')
+            default = root / 'sources/next-release/scripts/extract-ikconfig'
+            override = root / 'custom-tool'
+            for tool, extra in ((default, []), (override, ['--extract-ikconfig', str(override)])):
+                with self.subTest(tool=tool):
+                    if extra:
+                        config.unlink()  # An explicit tool does not depend on a default checkout.
+                    tool.parent.mkdir(parents=True, exist_ok=True)
+                    tool.write_bytes(b'untrusted tool')
+                    def check_tool(path, digest, label):
+                        if label == 'extract-ikconfig':
+                            self.assertEqual((path, digest), (tool, stock.EXTRACT_IKCONFIG_SHA256))
+                            check(path, digest, label)
+                    args = ['extract', str(root / 'out'), '--module-symvers', 'unused', *extra]
+                    with patch.object(stock, '__file__', str(root / 'tools/extract.py')), \
+                            patch.object(sys, 'argv', args), patch.object(stock, 'checked_file', check_tool), \
+                            self.assertRaisesRegex(SystemExit, 'extract-ikconfig SHA-256 mismatch'):
+                        stock.main()
+
+
 class StockAvbTests(unittest.TestCase):
     def test_an_unpinned_successful_executable_is_never_run(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(stock, 'run') as run:

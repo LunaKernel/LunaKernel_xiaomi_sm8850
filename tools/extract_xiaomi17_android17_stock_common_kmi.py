@@ -658,6 +658,15 @@ def ota_profile(ota: str) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+def default_extract_ikconfig() -> Path:
+    root = Path(__file__).resolve().parents[1]
+    dirs = [line.removeprefix("COMMON_SOURCE_DIR=") for line in (root / ".env").read_text().splitlines()
+            if line.startswith("COMMON_SOURCE_DIR=")]
+    if len(dirs) != 1 or not re.fullmatch(r"sources/[A-Za-z0-9_-][A-Za-z0-9._-]*", dirs[0]):
+        die("expected a single literal COMMON_SOURCE_DIR under sources/ in project .env")
+    return root / dirs[0] / "scripts/extract-ikconfig"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -680,12 +689,13 @@ def main() -> None:
     parser.add_argument(
         "--extract-ikconfig",
         type=Path,
-        default=Path("sources/aosp_common_6.12.92_kmi6_2026-09/scripts/extract-ikconfig"),
+        help="use this hash-checked tool instead of the one in the pinned build common checkout",
     )
     parser.add_argument("--module-symvers", type=Path, required=True)
     parser.add_argument("--module-exports-output", type=Path,
                         help="write the stock module export-owner manifest from the same extraction")
     args = parser.parse_args()
+    args.extract_ikconfig = args.extract_ikconfig or default_extract_ikconfig()
     ota = ota_profile(args.ota)
     evidence = Path("evidence") / args.ota
     args.boot_image = args.boot_image or evidence / "boot.img"
