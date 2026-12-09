@@ -26,7 +26,7 @@ validate_fixed_dependencies() {
 cache_paths() {
     local path
     validate_fixed_dependencies
-    [[ "${COMMON_SOURCE_DIR}" == sources/aosp_common_6.12.92_kmi6_2026-09 ]] || \
+    [[ "${COMMON_SOURCE_DIR}" == sources/aosp_common_6.12.92_kmi6_2026-09_r21 ]] || \
         fail "common 缓存路径不在固定范围: ${COMMON_SOURCE_DIR}"
     [[ "${COMMON_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || fail 'common 缓存缺少固定提交'
     printf '%s\t%s\n' common "${COMMON_SOURCE_DIR}"

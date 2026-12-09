@@ -21,7 +21,7 @@ from ci_dependencies import TOOLCHAIN_KEYS
 
 AK3_ARCHIVE = b"fixture archive\n"
 AK3_SHA = hashlib.sha256(AK3_ARCHIVE).hexdigest()
-COMMON_SOURCE = "sources/aosp_common_6.12.92_kmi6_2026-09"
+COMMON_SOURCE = "sources/aosp_common_6.12.92_kmi6_2026-09_r21"
 PHASES = ("init", "patch", "patch_external", "build")
 FIXED_PINS = {
     "BACKPORT_BUNDLE_MANIFEST_SHA256": "1" * 64,
