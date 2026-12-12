@@ -61,7 +61,9 @@ Binder 以一次完成并归还缓冲的同步事务为单位。分核、分模�
 
 ### B · Rust Binder AutoFDO，首个独立候选
 
-- [ ] **B1** 复核历史九项映射的原始样本、目标符号、逐项 AppliedSamples 和入口计数；拒绝重复、缺失、模糊或跨版本猜测，标出主要权重与未覆盖路径。
+- [x] **B1** 复核历史九项映射的原始样本、目标符号、逐项 AppliedSamples 和入口计数；拒绝重复、缺失、模糊或跨版本猜测，标出主要权重与未覆盖路径。
+
+  [离线复核](../tools/mi17_binder.py)：`python3 tools/mi17_binder.py "$AUDIT_ZIP" "$PROFILE" --llvm-profdata "$LLVM_PROFDATA"`。`0431fc8c` 的[九项映射](../patches/rust-binder-autofdo.map)与 `c524b15` 一致。逐项复算 192 条 AppliedSamples（186 条正权重），归档 TSV 入口均为原始 head + 1；历史包没有 IR。覆盖原 crate 的 9/138 项、12.62% 顶层权重，占全 Profile 0.1801%。`Thread::write` 和 ioctl 占九项权重的 56.8% 和 21.2%；`copy_transaction_data`、`reserve_new` 和 `Transaction::do_work` 等仍未映射。
 - [ ] **B2** 仅给 Binder 的 rustc 生产阶段准备有固定摘要的映射，核验编译指令、当次 remarks 与 IR，拒绝外溢、重复应用和失效映射。无 MLGO、无额外对齐，不改变默认构建；测试错配和回退。
 - [ ] **B3** B2 通过后单独构建，检查 `Thread::write`、ioctl、事务复制和冷命令外提后的调用、栈帧及最终布局。比较 0/4 KiB、等长普通/强对象事务及尾部，核实引用通知；达标后才扩展其他精确映射。
 

@@ -2,6 +2,7 @@
 *.sh text eol=lf
 *.patch text eol=lf -whitespace
 *.tsv text eol=lf
+patches/rust-binder-autofdo.map text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
