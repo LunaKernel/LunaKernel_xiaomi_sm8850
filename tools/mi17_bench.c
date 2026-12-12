@@ -350,6 +350,12 @@ int main(int argc, char **argv)
     binder = open("/dev/binder", O_RDWR | O_CLOEXEC);
     CHECK(file >= 0 && binder >= 0);
     CHECK(mmap(NULL, 128 * KB, PROT_READ, MAP_PRIVATE, binder, 0) != MAP_FAILED);
+#ifdef MI17_WINDOW
+    int ping_windows(void);
+    CHECK(fixed);
+    return ping_windows();  // 不初始化 PMU、内存和文件测试
+#endif
+#line 347
     CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets));
     ep = epoll_create1(EPOLL_CLOEXEC);
     event = eventfd(0, EFD_CLOEXEC);
@@ -396,8 +402,10 @@ int main(int argc, char **argv)
     return 0;
 }
 
-#if defined(MI17_PEER) && defined(MI17_DIAGNOSTICS)
-#error "build peer and diag separately"
+#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) > 1
+#error "build diagnostic modes separately"
+#elif defined(MI17_WINDOW)
+#include "mi17_window.h"
 #elif defined(MI17_PEER)
 #include "mi17_peer.h"
 #elif defined(MI17_DIAGNOSTICS)

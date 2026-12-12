@@ -95,7 +95,28 @@ python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 - `single` 和 `adjacent`：两侧分别留出一个进程或两个相邻进程，列出 5×5 或 4×4 种差值的极值，不首尾相接。**重采样和留出都只描述本窗口的敏感性**；进程可能有时间相关性，且每版只有一次启动时无法估计启动间误差，不能当作内核效应的置信区间或显著性检验。
 - `4k-empty` 是同核同轮 4 KiB 减空载荷的累计增量，`paired` 另报每进程轮差中位数再取组中位数。两者受固定先后顺序影响，不能当成纯复制成本。`context` 的 CPU PSI some 用快照间 `Δtotal` 微秒除以 `Δuptime` 微秒；按进程列范围。`DISJOINT` 提示两组范围不相交。压力可能受测试本身影响；不按它筛样或回归调平。`control` 只报对照项调用线程降幅，不扣减主值。
 
-**隔离与恢复。** 每次微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，校验 SHA-256 后 `chmod 700`，执行完复核再删除。`su` 读环境；`fixed`、`diag` 和 `peer` 另用 [控制器](../tools/mi17_control.sh) 核对暂停的子进程，对其 `renice -n -10`，把 policy0/6 的上下限临时收窄到 2496000/2880000 kHz，不提高原上限。设备端在退出、异常和 HUP/INT/TERM 时恢复并回读两簇原始 min/max，宿主复核前后快照。控制器本身遭 SIGKILL 等情形无法靠 trap 保证恢复，断连须先核实原值，异常立即停止，不盲目重试。`dynamic` 保持 WALT 和 nice 0，保留变频批次，不能解释为同频收益。两者都为普通调度，绑 CPU4/7；同簇对端 5/6，跨簇 7/4。亲和性和优先级随进程退出，不改 governor、温控、THP、ZRAM 配置或清缓存。
+**定频 Binder 窗口（独立模式）。** [window](../tools/mi17_window.h) 用于观察持续吞吐和单位成本，不接在全矩阵四组之后。每组单独获准；`NOTES` 为事先按目标 Image 核实的 `/sys/kernel/notes` SHA-256。`FIRST`、`SECOND` 是同版两次启动各 5 条 JSON 的路径数组；`BASE`、`NEW` 则是不同版本各自独立采集的两组。不要把两次启动合并成一组。
+
+```bash
+zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
+  -DMI17_WINDOW tools/mi17_bench.c -o work/tools/luna-mi17-window-v1
+# 单组采集；换版本须更新 RELEASE、NOTES 并重新获准，不能用 --repeat-of
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode window --notes-sha256 "$NOTES"
+# 仅同版复测：机主重启并确认后，先校验首组，再核对新启动、采集、比较
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode window --notes-sha256 "$NOTES" --repeat-of "${FIRST[@]}"
+# 以下均离线：单组汇总、同版跨启动差、异版实测差（分别对每个 NEW 组执行）
+python3 tools/mi17_bench.py --summarize "${FIRST[@]}"
+python3 tools/mi17_bench.py --compare "${FIRST[@]}" --new "${SECOND[@]}"
+python3 tools/mi17_bench.py --window-contrast --compare "${BASE[@]}" --new "${NEW[@]}"
+```
+
+- 每组上传前[检查](../tools/mi17_window.py)两段约 2 秒的空闲状态：按 `/proc/stat` 前八列增量，非 idle 占比（含 iowait）各不超过 20%。每次命令只查一次，失败停止；如另获有限次繁忙重试授权，仅在首次上传前因繁忙退出时重试，首次通过即采，不按结果择组。预检和采集中的 CPU PSI some 仅作诊断，不按高低筛样；仍校验预检计数器完整且不倒退。
+- 所有窗口组均核对程序与控制器摘要、槽位、运行环境、组内内核和启动身份。单组及同版两组合并时，若快照温差超过 3 °C，所有快照和控制器峰值须不超过 25.5 °C，报告标注例外。默认两组比较要求内核一致、启动不同，输出无方向的对称差。
+- `--window-contrast` 仅用于异版离线描述。两组须同槽，release、内核注记摘要和启动摘要分别不同。温差按各组独立校验，组间列出温度、开机时长与压力范围，不作匹配或校正。以 BASE 为分母报成本降幅和吞吐增幅，正值为改善；不能作为通过同版复测、单项归因或放行的证据。
+- 每进程预热一轮不计，正式 10 轮。CPU4/7 × 空/4 KiB，每格 `trace` 按原方式逐笔计时 128 次、`count` 固定 128 次、`timed` 以 100 ms 为目标。后两者每 8 次读一次单调时钟，保留首次达到截止时间的整批，以实际 `wall_ns` 为准；核、载荷和方法轮换起点、成对反转顺序。另测 `gettid`；不测 PMU，只有 `trace` 提供批内 P95/P99，报告批分位数的中位数。
+- 每格 `ops/s = 10⁹ × Σ次数 / Σwall_ns`，CPU 和 wall 成本各用 `Σ耗时 / Σ次数`，再按四格等量取平均。综合吞吐是等量 wall 成本的倒数，不把快核完成更多次当成更高权重。每进程 154 行原始样本，不能与旧版全矩阵拼组。判断规则见[性能判据](PERFORMANCE.md#定时窗口复测)。
+
+**隔离与恢复。** 每次微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，校验 SHA-256 后 `chmod 700`，执行完复核再删除。`su` 读环境；`fixed`、`diag`、`peer` 和 `window` 另用 [控制器](../tools/mi17_control.sh) 核对暂停的子进程，对其 `renice -n -10`，把 policy0/6 的上下限临时收窄到 2496000/2880000 kHz，不提高原上限。设备端在退出、异常和 HUP/INT/TERM 时恢复并回读两簇原始 min/max，宿主复核前后快照。控制器本身遭 SIGKILL 等情形无法靠 trap 保证恢复，断连须先核实原值，异常立即停止，不盲目重试。`dynamic` 保持 WALT 和 nice 0，保留变频批次，不能解释为同频收益。两者都为普通调度，绑 CPU4/7；同簇对端 5/6，跨簇 7/4。亲和性和优先级随进程退出，不改 governor、温控、THP、ZRAM 配置或清缓存。
 
 **负载与边界。** [主程序](../tools/mi17_bench.c)和[内存、文件负载](../tools/mi17_memory.h)定频共 48 项，动态复测其中 12 项。覆盖用户循环、系统调用、路径深浅和 4/16/64 KiB 热读、EROFS 热映射、VMA 拆并、匿名缺页与单独首次写/释放、COW、依赖读、Unix/pipe、epoll、空唤醒、同/跨簇 futex、短休眠后突发、500 μs 定时等待、Binder VERSION 与 0/4 KiB 同步 PING。PING 包含服务端，不能只归因于驱动或调用核。`MADV_HUGEPAGE` 是建议，不证明 mTHP 已分配。只对自身 256 KiB 可压缩页做 `MADV_PAGEOUT`，仅全 64 页实际非驻留的批次可用；不能代表持续内存压力。F2FS 仅匿名 `O_TMPFILE|O_EXCL` 缓存覆盖、随机读和单独 `fdatasync`，每进程 3296 KiB 逻辑写入，退出即回收；不支持时跳过，不当作闪存吞吐。
 
@@ -105,7 +126,7 @@ python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 
 **双端诊断。** [peer](../tools/mi17_peer.h) 单独定频测 CPU4→5、4→7、7→6、7→4，每批 384 次 futex 往返。两线程各读自身 CPU 时钟和频率端点；创建、绑核、退出、join 和排序不计入，最后一次响应唤醒计入对端。`total_cpu_ns` 在**同一批**内加 `thread_ns` 与 `peer_ns`，再算累计、典型值与慢批。两线程可并行，总 CPU 可大于 wall；P95/P99 来自调用侧逐次计时。不含其他执行上下文，不采 PMU，不测 Binder 服务端，也不用于补算历史数据。ZIP 另须包含本组的 `work/tools/luna-mi17-peer-v1`。
 
-**证据。** 默认每组 5 次独立进程运行（`--runs` 3–9，不是 5 次重启），微基准每进程 40 秒闹钟，组内 150 秒后不再起新进程。每核交替跑 12 轮，丢弃第 0 轮，按每次至少 5 个可比批次先取中位数，再对独立运行等权取中位数和 MAD。记录 wall/thread、缺页、切换、频率、批均值 P90；Binder PING、双线程 futex 和定时等待另计批内逐请求 P95/P99（包含计时开销，定时等待含请求的 500 μs）。PMU cycles/instructions 仅调用线程，不可用记录 errno/空值。`evidence/device/` 保留原始批次、前后状态与不完整记录，不提交。比较拒绝混用模式、内核组内身份变化、重复或残缺记录、环境漂移、温差超过 3 °C；定频另验两簇驻留增量、零切换、实际频点及批次端点。缺页路径默认匹配实际 `minflt/n`；仅在有意测试 THP 策略时显式加 `--thp-experiment`，展示策略差别，计入所有命中/回退成本。正差值指耗时下降；对照项漂移、样本不足或差值落在噪声内不下结论。
+**证据。** 默认每组 5 次独立进程运行（`--runs` 3–9，不是 5 次重启），微基准每进程 40 秒闹钟，组内 150 秒后不再起新进程。除上述 `window` 外，每核交替跑 12 轮，丢弃第 0 轮，按每次至少 5 个可比批次先取中位数，再对独立运行等权取中位数和 MAD。记录 wall/thread、缺页、切换、频率、批均值 P90；Binder PING、双线程 futex 和定时等待另计批内逐请求 P95/P99（包含计时开销，定时等待含请求的 500 μs）。PMU cycles/instructions 仅调用线程，不可用记录 errno/空值。`evidence/device/` 保留原始批次、前后状态与不完整记录，不提交。比较拒绝混用模式、内核组内身份变化、重复或残缺记录、环境漂移；温差上限 3 °C（`window` 按上文区分组内、同版和异版）；定频另验两簇驻留增量、零切换、实际频点及批次端点。缺页路径默认匹配实际 `minflt/n`；仅在有意测试 THP 策略时显式加 `--thp-experiment`，展示策略差别，计入所有命中/回退成本。正差值指耗时下降；对照项漂移、样本不足或差值落在噪声内不下结论。
 
 **独立 UI。** 仅机主已解锁、无通话/浮窗、原生竖屏桌面且全程勿触。恢复原策略后，[UI 采集](../tools/mi17_ui.py)每轮强停并冷启系统设置、HOME、回前台、首页短滑一次，最后停留设置。55 秒调度预算；校验进程连续性、焦点、全屏和启动状态，失败停止。仅整组都明确 `HOT` 时比较 `TotalTime`，`UNKNOWN (0)` 的零值不算热启成绩。另测回前台前设备 `Uptime` 至首个新 HWUI 完成帧，包含查询收尾与 `am` 调用开销。滚动只计设置新增帧，保留 OTA08 实测的 `Flags`（0、16、48），低位含可见性变化或跳帧等标记的帧不进入滚动分位数（[AOSP FrameInfo](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/main/libs/hwui/FrameInfo.h)），不清统计。进程冷启不是清缓存冷启，帧完成耗时不是屏幕实际呈现时间。均不替代实机功能、长时间功耗和稳定性验收。
 

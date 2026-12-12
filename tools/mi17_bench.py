@@ -17,6 +17,11 @@ import subprocess
 import time
 import zipfile
 
+if __package__:
+    from . import mi17_window as window
+else:
+    import mi17_window as window
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BINARY = ROOT / 'work/tools/luna-mi17-bench-v2'
 CONTROL = ROOT / 'tools/mi17_control.sh'
@@ -44,7 +49,7 @@ PEER_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt 
 COST = ('wall_ns', 'thread_ns')
 PEER_COST = COST + ('peer_ns', 'total_cpu_ns')
 SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER}
-CLAMPED = ('fixed', 'diag', 'peer')
+CLAMPED = ('fixed', 'diag', 'peer', 'window')
 SWAP = ('pageout_256k', 'refault_256k')
 TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
     t for t in DIAG if t.startswith('binder_'))
@@ -128,13 +133,14 @@ def validate_peer(key, row, index):
 
 def parse(raw, mode='legacy'):
     samples = {}
-    order = diag_order()
+    order = window.order() if mode == 'window' else diag_order()
     reader = csv.DictReader(io.StringIO(raw))
-    if (mode == 'peer') != (reader.fieldnames == PEER_COLUMNS):
-        raise ValueError('peer columns do not match mode')
+    for name, columns in (('peer', PEER_COLUMNS), ('window', window.COLUMNS)):
+        if (mode == name) != (reader.fieldnames == columns):
+            raise ValueError(f'{name} columns do not match mode')
     for row in reader:
-        if mode == 'peer' and (None in row or None in row.values()):
-            raise ValueError('malformed peer sample')
+        if mode in ('peer', 'window') and (None in row or None in row.values()):
+            raise ValueError(f'malformed {mode} sample')
         key = (int(row['cpu']), row['test'], int(row['round']))
         if key in samples:
             raise ValueError(f'duplicate sample: {key}')
@@ -158,8 +164,13 @@ def parse(raw, mode='legacy'):
                 validate_diag(key, values, next(order, None))
             elif mode == 'peer':
                 validate_peer(key, values, len(samples))
+            elif mode == 'window':
+                window.validate(key, values, next(order, None))
         samples[key] = values
-    if set(samples) != {(c, t, r) for c in (4, 7) for t in SUITES[mode] for r in range(12)}:
+    if mode == 'window':
+        if next(order, None) is not None:
+            raise ValueError('incomplete window run')
+    elif set(samples) != {(c, t, r) for c in (4, 7) for t in SUITES[mode] for r in range(12)}:
         raise ValueError('incomplete or unknown benchmark run')
     return samples
 
@@ -170,6 +181,8 @@ def usable(row, test):
 
 def summary(raw, mode='legacy'):
     rows = parse(raw, mode)
+    if mode == 'window':
+        return window.summarize([rows])
     result = {}
     for cpu in (4, 7):
         for test in SUITES[mode]:
@@ -209,8 +222,9 @@ def summary(raw, mode='legacy'):
     return result
 
 
-def snapshot(adb):
-    info = dict(s.split('=', 1) for s in adb('shell', 'su -c ' + shlex.quote(PROBE)).splitlines() if '=' in s)
+def snapshot(adb, extra=''):
+    probe = 'su -c ' + shlex.quote(extra + PROBE)
+    info = dict(s.split('=', 1) for s in adb('shell', probe).splitlines() if '=' in s)
     if (info['device'], info['soc'], info['boot'], info['page'], info['ota'], info['selinux'], info['online']) != (
             'pudding', 'SM8850', '1', '4096', 'OS4.0.8.0.XPCCNXM', 'Enforcing', '0-7'):
         raise ValueError('requires a booted Xiaomi 17 SM8850 OTA08 with 4K pages, SELinux and both clusters')
@@ -287,7 +301,7 @@ def validate_control(meta):
 
 def binary(mode):
     # 各模式使用互斥临时产物；peer 不改原 v2/diag 二进制。
-    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY}.get(mode, BINARY)
+    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v1')}.get(mode, BINARY)
 
 
 def execute(adb, mode, before, sha):
@@ -307,11 +321,28 @@ def execute(adb, mode, before, sha):
         adb('shell', 'rm ' + REMOTE)
 
 
+def check_temperatures(runs, mode, before=None, *, report=False):
+    temps = [int(x[t][BATTERY+'temp']) for x in runs for t in ('before', 'after')]
+    if before is not None:
+        temps.append(int(before[BATTERY+'temp']))
+    span = max(temps) - min(temps)
+    if span <= 30:
+        return
+    if mode != 'window':
+        raise ValueError('battery temperature spread exceeds 3 C')
+    peak = max(max(temps), max(int(x['control']['battery_peak']) for x in runs))
+    if min(temps) <= 0 or peak > 255:
+        raise ValueError('window temperature spread exceeds 3 C outside low-temperature range')
+    if report:
+        print(f'window low-temperature exception: spread={span/10:.1f} C, peak={peak/10:.1f} C <= 25.5 C')
+
+
 def record(args, first=None):
     adb = connection(args)
     sha = hashlib.sha256(binary(args.mode).read_bytes()).hexdigest()
     start = datetime.datetime.now(datetime.timezone.utc)
-    before = snapshot(adb)
+    extra = window.IDENTITY if args.mode == 'window' else ''
+    before = snapshot(adb, (window.IDLE if extra and not first else '') + extra)
     print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
     ready(before)
     if before['release'] != args.release:
@@ -323,6 +354,22 @@ def record(args, first=None):
         fixed_script(before)  # 上传前排除不可用频点
     data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, mode=args.mode, complete=False,
                 controller_sha256=hashlib.sha256(CONTROL.read_bytes()).hexdigest())
+    if args.mode == 'window':
+        if not first:
+            window.idle_check(before)
+        identity = window.identity(before)
+        if before['notes_sha256'] != args.notes_sha256 or (first and identity != window.identity(first['before'])):
+            raise ValueError('unexpected kernel notes or changed boot')
+        reference = first or (args.repeat_of and args.repeat_of[0])
+        if reference and any(data[k] != reference[k] for k in ('binary_sha256', 'controller_sha256')):
+            raise ValueError('benchmark or controller changed')
+        if args.repeat_of and not first:
+            previous = reference['before']
+            window.check_repeat(window.identity(previous), identity)
+            if environment(previous) != environment(before):
+                raise ValueError('repeat environment mismatch')
+        if args.repeat_of:
+            check_temperatures(args.repeat_of, args.mode, before, report=not first)
     out = ROOT / 'evidence/device' / start.strftime(f'mi17-{args.mode}-%Y%m%dT%H%M%S%fZ.json')
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open('x', encoding='utf-8') as stream:
@@ -333,7 +380,9 @@ def record(args, first=None):
                 data['control'] = dict(line[1:].split('=', 1) for line in raw if line.startswith('@'))
                 data['csv'] = '\n'.join(line for line in raw if not line.startswith('@'))
             finally:
-                after = data['after'] = snapshot(adb)
+                after = data['after'] = snapshot(adb, extra)
+                if args.mode == 'window' and window.identity(after) != identity:
+                    raise ValueError('kernel or boot changed during measurement; verify restoration')
                 if environment(before) != environment(after):
                     changed = set(environment(before).items()) ^ set(environment(after).items())
                     raise ValueError(f'verify restoration; environment changed: {changed}')
@@ -593,7 +642,9 @@ def report_fixed_ping(groups, rows):
         emit('all:equal', totals, 4 * ops)
 
 
-def compare(base, new=None, thp_experiment=False):
+def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
+    if window_contrast and (not base or not new or base[0].get('mode') != 'window'):
+        raise ValueError('window contrast requires two window series')
     groups = (base,) if new is None else (base, new)
     runs = base + (new or [])
     if min(map(len, groups)) < 3:
@@ -603,8 +654,8 @@ def compare(base, new=None, thp_experiment=False):
     if len({x['binary_sha256'] for x in runs}) != 1:
         raise ValueError('benchmark binary mismatch')
     mode = base[0].get('mode', 'legacy')
-    if mode == 'peer' and (thp_experiment or not base[0].get('controller_sha256')):
-        raise ValueError('peer requires a fixed controller and unchanged policy')
+    if mode in ('peer', 'window') and (thp_experiment or not base[0].get('controller_sha256')):
+        raise ValueError(f'{mode} requires a fixed controller and unchanged policy')
     if any(x.get('mode', 'legacy') != mode or x.get('controller_sha256') != base[0].get('controller_sha256')
            for x in runs):
         raise ValueError('mixed protocols')
@@ -626,14 +677,21 @@ def compare(base, new=None, thp_experiment=False):
     if mode != 'legacy':
         if len({x['csv'] for x in runs}) != len(runs):
             raise ValueError('duplicate samples')
-        temps = [int(x[t][BATTERY + 'temp']) for x in runs for t in ('before', 'after')]
-        if max(temps) - min(temps) > 30:
-            raise ValueError('battery temperature spread exceeds 3 C')
+        # 异版并列只复用单组温度门槛；组间温度单列，不认定为匹配实验。
+        for series in (groups if window_contrast else (runs,)):
+            check_temperatures(series, mode, report=True)
     diff = set(environment(base[0]['before']).items()) ^ set(environment(groups[-1][0]['before']).items())
     if diff and (not thp_experiment or not all(k.startswith('/sys/kernel/mm/transparent_hugepage/') for k, _ in diff)):
         raise ValueError(f'cross-group environment mismatch: {diff}')
     if thp_experiment:
         print('THP policy experiment, inclusive fault paths:', sorted(diff))
+    if mode == 'window':
+        groups = [sorted(g, key=lambda x: datetime.datetime.fromisoformat(x['start_utc'])) for g in groups]
+        window.validate_groups(groups, contrast=window_contrast)
+        rows = [[parse(x['csv'], mode) for x in group] for group in groups]
+        report_context(groups)
+        window.report(rows, mad, contrast=window_contrast)
+        return
     rows = [parse(x['csv'], mode) for x in runs]
     if mode == 'diag':
         report_diag(rows, len(base))
@@ -718,14 +776,16 @@ def record_series(args):
         display_identity(data)
         if environment(data['after']) != environment(first['before']):
             raise ValueError('runtime environment changed; retained partial evidence')
+        if data.get('mode') == 'window' and args.repeat_of:
+            check_temperatures(args.repeat_of + results, 'window')
     return results
 
 
 def load_runs(paths, mode):
     if not mode:
         return [json.loads(p.read_text(encoding='utf-8')) for p in paths]
-    if len(paths) != 1 or mode not in ('fixed', 'dynamic', 'diag', 'peer'):
-        raise ValueError('archive replay requires one ZIP per group and fixed, dynamic, diag or peer mode')
+    if len(paths) != 1 or mode not in (*CLAMPED, 'dynamic'):
+        raise ValueError('archive replay requires one ZIP per group and a benchmark mode')
     # 只读本模式的整组记录，不解压或运行归档内的代码。
     with zipfile.ZipFile(paths[0]) as archive:
         names = archive.namelist()
@@ -756,13 +816,30 @@ if __name__ == '__main__':
     parser.add_argument('--new', type=pathlib.Path, nargs='+', metavar='NEW')
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
-    parser.add_argument('--mode', choices=('fixed', 'dynamic', 'diag', 'peer', 'ui'),
-                        help='record: fixed/diag/peer clamp both clusters, ui controls Settings; offline: select ZIP cohort')
+    parser.add_argument('--mode', choices=(*CLAMPED, 'dynamic', 'ui'),
+                        help='fixed/diag/peer/window clamp both clusters, ui controls Settings; offline: select ZIP cohort')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
+    parser.add_argument('--notes-sha256', help='window: expected SHA-256 of /sys/kernel/notes')
+    parser.add_argument('--repeat-of', nargs=5, type=pathlib.Path, metavar='JSON',
+                        help='window: first boot records, require a matching new boot before uploading')
+    parser.add_argument('--window-contrast', action='store_true',
+                        help='offline only: describe two different window kernels, not a matched experiment')
     args = parser.parse_args()
+    if args.window_contrast and not (args.compare and args.new and args.mode in (None, 'window')):
+        parser.error('--window-contrast requires --compare BASE... --new NEW... with window records')
+    if (args.repeat_of or args.notes_sha256) and not (args.serial and args.mode == 'window'):
+        parser.error('--repeat-of and --notes-sha256 are for window recording only')
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
-            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|ui')
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|ui')
+        if args.mode == 'window':
+            if args.runs != 5 or not re.fullmatch('[0-9a-f]{64}', args.notes_sha256 or ''):
+                parser.error('window requires --runs 5 and --notes-sha256 SHA256')
+            if args.repeat_of:
+                args.repeat_of = load_runs(args.repeat_of, None)
+                if any(x.get('mode') != 'window' for x in args.repeat_of):
+                    parser.error('expected first boot window records')
+                compare(args.repeat_of)
         if args.mode == 'ui':
             import mi17_ui
             def ui_snapshot(adb):
@@ -772,7 +849,11 @@ if __name__ == '__main__':
                 return info
             mi17_ui.record_ui(connection(args), ui_snapshot, ROOT, args.runs)
         else:
-            compare(record_series(args))
+            current = record_series(args)
+            if args.repeat_of:
+                compare(args.repeat_of, current)
+            else:
+                compare(current)
     elif bool(args.compare) != bool(args.new) or args.mode == 'ui' or args.release:
         parser.error('use --summarize RUN... or --compare BASE... --new NEW...; specify --mode only for ZIPs')
     else:
@@ -780,8 +861,8 @@ if __name__ == '__main__':
         new = load_runs(args.new, args.mode) if args.new else None
         if 'component' in base[0]:
             import mi17_ui
-            if not new or len(base) != 1 or len(new) != 1 or args.thp_experiment:
+            if not new or len(base) != 1 or len(new) != 1 or args.thp_experiment or args.window_contrast:
                 parser.error('use --compare UI_BASE --new UI_NEW')
             mi17_ui.compare_ui(base[0], new[0])
         else:
-            compare(base, new, args.thp_experiment)
+            compare(base, new, args.thp_experiment, window_contrast=args.window_contrast)

@@ -315,6 +315,153 @@ class ControlledTests(unittest.TestCase):
         self.assertIn('matched base=100.00', text)
         self.assertIn('new=100.00 ns/op ops=150 slow=0/15', text)
 
+    def window_csv(self, serial=0, timed_scale=1):
+        lines = [','.join(bench.window.COLUMNS)]
+        for cpu, test, r in bench.window.order():
+            khz = 2496000 if cpu == 4 else 2880000
+            method = test.split('_')[0]
+            n = 140000 if test == 'gettid' else 128
+            prev = 1200000 if method == 'count' else 0
+            wall = 1500000
+            if method == 'timed':
+                # 预热、核间工作量不等，首轮少完成一半事务；保留 100 us 越界。
+                n = 8 if not r else (4000 if r == 1 else 8000) * (2 if cpu == 7 else 1) * timed_scale
+                wall, prev = 100100000, (99990000 if r else 0)
+            tail = '15000,16000' if method == 'trace' else '0,0'
+            lines.append(f'{r},{cpu},{test},{n},{wall},{wall//2+serial},{khz},{khz},0,0,0,1,-10,{tail},1,{prev}')
+        return '\n'.join(lines)
+
+    def test_window_uses_actual_elapsed_total_ops_and_equal_cells(self):
+        raw = self.window_csv()
+        data = bench.summary(raw, 'window')
+        self.assertEqual(data['4:timed']['ops'], 76000)
+        self.assertEqual(data['4:timed']['max_overrun_ns'], 100000)
+        self.assertAlmostEqual(data['4:timed']['ops_s'], 76000/1.001)
+        self.assertAlmostEqual(data['equal:timed']['wall_ns'], 1001000000/76000 * .75)
+        self.assertAlmostEqual(data['equal:timed']['ops_s'], 76000/1.001 / .75)
+        self.assertEqual(data['4:trace']['p99_ns'], 16000)
+        self.assertNotIn('p99_ns', data['4:timed'])
+        self.assertEqual(bench.window.gap(50, 100), bench.window.gap(1/50, 1/100))
+        lines = raw.splitlines()
+        for bad in ('\n'.join([lines[0], lines[2], lines[1], *lines[3:]]), '\n'.join(lines[:-1]),
+                    raw.replace(',100100000,', ',99999999,', 1), raw.replace(',99990000\n', ',100000000\n', 1),
+                    raw.replace(',4000,', ',4001,', 1), raw.replace(',128,', ',120,', 1),
+                    raw.replace('15000,16000', '0,0', 1), raw.replace('2496000', '800000', 1),
+                    raw.replace(',-10,', ',0,', 1), raw.replace('prev_ns', 'other')):
+            with self.assertRaises(ValueError):
+                bench.parse(bad, 'window')
+        with self.assertRaises(ValueError):
+            bench.parse(raw, 'fixed')
+
+    def window_groups(self):
+        idle = dict(idle0='59 10000 9000 0', idle1='61 11600 10500 12000', idle2='63 13200 12000 24000')
+        info = self.info | dict(boot='1', slot='_b', notes_sha256='c'*64, boot_sha256='a'*64)
+        def make(i):
+            before = info | dict(uptime=str(64+8*(i%5)), boot_sha256=('a' if i < 5 else 'b')*64)
+            return dict(start_utc=f'2026-12-12T12:0{i//5}:{8*(i%5):02}+00:00', mode='window',
+                        binary_sha256='d'*64, controller_sha256='e'*64, control=self.control(), complete=True,
+                        csv=self.window_csv(i), before=before | ({} if i%5 else idle),
+                        after=before | dict(uptime=str(70+8*(i%5))))
+        return [make(i) for i in range(5)], [make(i) for i in range(5, 10)], idle
+
+    def test_window_contrast_is_explicit_and_descriptive(self):
+        base, new, _ = self.window_groups()
+        key = bench.BATTERY+'temp'
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, 'distinct releases'):
+                bench.compare(base, new, window_contrast=True)
+            with self.assertRaisesRegex(ValueError, 'two window series'):
+                bench.compare(base, window_contrast=True)
+            for i, x in enumerate(new):
+                for t in ('before', 'after'):
+                    x[t].update(release='6.12.92-android16-luna-g9c89b1c8-4k', notes_sha256='f'*64)
+                # 同样的时间完成双倍工作量：单位耗时减半，吞吐翻倍。
+                x['csv'] = self.window_csv(i, timed_scale=2)
+            with self.assertRaisesRegex(ValueError, 'same kernel'):
+                bench.compare(base, new)
+            for x in new:
+                for t in ('before', 'after'):
+                    x[t][key] = '290'
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bench.compare(base, new, window_contrast=True)
+            self.assertIn('different kernels, descriptive only', out.getvalue())
+            self.assertIn('wall drop=+50.0000% throughput change=+100.0000%', out.getvalue())
+            self.assertIn('median batch MAD%=[0.0, 0.0]', out.getvalue())
+            self.assertNotIn('boot gap=', out.getvalue())
+            for delta in (dict(boot_sha256='a'*64), dict(slot='_a'), dict(notes_sha256='c'*64),
+                          dict(release=self.info['release'])):
+                bad = [x | {k: x[k] | delta for k in ('before', 'after')} for x in new]
+                with self.assertRaisesRegex(ValueError, 'distinct releases'):
+                    bench.compare(base, bad, window_contrast=True)
+            new[-1]['after'][key] = '321'
+            with self.assertRaisesRegex(ValueError, 'temperature'):
+                bench.compare(base, new, window_contrast=True)
+
+    def test_window_requires_two_distinct_matching_boots_and_low_load(self):
+        base, new, idle = self.window_groups()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(ValueError, 'timestamps'):
+                bench.compare(base, new[:-1] + [new[-1] | dict(start_utc='2026-12-12T12:09:00+00:00')])
+            bench.compare(base[::-1], new)
+            self.assertIn('equal:timed', out.getvalue())
+            self.assertIn('mean cell gap=', out.getvalue())
+            self.assertIn('same kernel, two boots', out.getvalue())
+            for delta in (dict(boot_sha256='a'*64), dict(slot='_a'), dict(notes_sha256='a'*64)):
+                with self.assertRaisesRegex(ValueError, 'different boot'):
+                    bench.compare(base, [x | {k: x[k] | delta for k in ('before', 'after')} for x in new])
+            with self.assertRaisesRegex(ValueError, 'five processes'):
+                bench.compare(base[1:], new)
+            with self.assertRaisesRegex(ValueError, 'changed within'):
+                bench.compare(base[:-1] + [base[-1] | dict(after=new[0]['after'] | dict(uptime='102'))])
+            with self.assertRaisesRegex(ValueError, 'temperature'):
+                bench.compare(base, new[:-1] + [new[-1] | dict(after=new[-1]['after'] | {bench.BATTERY+'temp':'281'})])
+            bench.window.idle_check(idle | dict(idle2='63 13200 11780 134400'))
+            self.assertIn('non-idle=20.00% CPU PSI some=6.12%', out.getvalue())
+            for bad in ('63 13200 11779 24000', '63 13200 12000 11999', '63 1000 12000 24000', ''):
+                with self.assertRaises(ValueError):
+                    bench.window.idle_check(idle | dict(idle2=bad))
+
+    def test_window_low_temperature_exception_checks_actual_peak(self):
+        key = bench.BATTERY + 'temp'
+        first = dict(before={key: '216'}, after={key: '220'}, control=dict(battery_peak='220'))
+        second = dict(before={key: '250'}, after={key: '255'}, control=dict(battery_peak='255'))
+        bench.check_temperatures([first], 'window', second['before'])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            bench.check_temperatures([first, second], 'window', report=True)
+        self.assertIn('low-temperature exception: spread=3.9 C, peak=25.5 C', out.getvalue())
+        for mode in ('fixed', 'dynamic', 'diag', 'peer'):
+            with self.assertRaisesRegex(ValueError, 'temperature'):
+                bench.check_temperatures([first, second], mode)
+        with self.assertRaisesRegex(ValueError, 'temperature'):
+            bench.check_temperatures([first], 'window', {key: '256'})
+        with self.assertRaisesRegex(ValueError, 'temperature'):
+            bench.check_temperatures([first, second | dict(control=dict(battery_peak='256'))], 'window')
+        bench.check_temperatures([second], 'window', {key: '280'})  # 原 3 °C 规则仍有效
+
+    def test_window_preflight_refuses_before_upload(self):
+        before = self.info | dict(boot='1', slot='_b', notes_sha256='c'*64, boot_sha256='a'*64,
+                                  idle0='59 10000 9000 0', idle1='61 11600 10500 12000', idle2='63 13200 12000 24000')
+        status = {bench.BATTERY+'status': 'Discharging'}
+        before.update(status)
+        ref = dict(before=before, after=before, control=self.control(), binary_sha256=hashlib.sha256(b'test').hexdigest(),
+                   controller_sha256=hashlib.sha256(bench.CONTROL.read_bytes()).hexdigest())
+        args = mock.Mock(mode='window', release=before['release'], notes_sha256='c'*64, repeat_of=[ref]*5)
+        with mock.patch.object(bench, 'connection') as connect, mock.patch.object(bench, 'snapshot') as probe, \
+                mock.patch.object(bench, 'binary') as binary, mock.patch.object(bench, 'execute') as execute, \
+                contextlib.redirect_stdout(io.StringIO()):
+            binary.return_value.read_bytes.return_value = b'test'
+            repeat = before | dict(boot_sha256='b'*64)
+            for state, reason in [(before, 'different boot'), (repeat | dict(notes_sha256='d'*64), 'notes'),
+                                  (repeat | dict(idle1='61 11600 9500 12000'), 'load high'),
+                                  (repeat | {bench.BATTERY+'status': 'Charging'}, 'environment'),
+                                  (repeat | {bench.BATTERY+'temp': '281'}, 'temperature')]:
+                probe.return_value = state
+                with self.assertRaisesRegex(ValueError, reason):
+                    bench.record(args)
+            execute.assert_not_called()
+            connect.return_value.assert_not_called()
+            self.assertIn(bench.window.IDLE, probe.call_args.args[1])
+
     def test_completed_boot_does_not_require_five_minutes(self):
         info = self.info | dict(boot='1', uptime='75.5')
         bench.ready(info)
