@@ -2,6 +2,7 @@
 import contextlib
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,9 +10,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import audit_compile_commands as audit
+import mi17_binder as binder
 
 
-class EarlyAlignmentTests(unittest.TestCase):
+class CompilerAuditTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -26,6 +28,7 @@ class EarlyAlignmentTests(unittest.TestCase):
         rust = ("rustc --target=aarch64-unknown-none-softfloat -Ctarget-cpu=generic "
                 "-Ztune-cpu=tune -Ctarget-feature=-neon -Ccodegen-units=1 -Zprofile-sample-use=prof "
                 f"'-Cllvm-args={llvm}'")
+        self.rust = rust
         for name in ('kernel/sched/.fair.o.cmd', 'mm/.filemap.o.cmd', 'fs/f2fs/.node.o.cmd',
                      'rust/helpers/.helpers.bc.cmd'):
             self.save(name, self.clang + ' -fprofile-sample-use=prof src.c')
@@ -67,3 +70,93 @@ class EarlyAlignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, message):
                     self.run_audit()
         self.run_audit('--preflight')  # stale map_range command is out of scope
+
+    def configure(self, switch, digest=binder.MAP_SHA256):
+        source = (binder.MAP.parent / 'build.sh').read_text()
+        script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
+        HOST_WORKSPACE_DIR=$1 AUDIT_DIR=$2 RUST_BINDER_REMAP=$3 RUST_BINDER_REMAP_SHA256=$4
+        MAKE_ARGS=(CLANG_AUTOFDO_PROFILE=prof)
+        configure_binder_remap
+        printf '%s\\n' "${MAKE_ARGS[@]}" "${BINDER_AUDIT_ARGS[@]}"
+        '''
+        return subprocess.run(['bash', '-c', script, 'fixture', str(binder.MAP.parents[1]), str(self.root),
+                               switch, digest], capture_output=True, text=True, timeout=10)
+
+    def binder_stages(self):
+        self.save(self.record, self.clang + f' -mstrict-align -o {self.unit}.o {self.unit}.c')
+        result = self.configure('1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile, flags, option = result.stdout.splitlines()
+        self.assertEqual((profile, option), ('CLANG_AUTOFDO_PROFILE=prof', '--binder-remap'))
+        self.assertTrue(flags.startswith('RUSTFLAGS_rust_binder_main.o='))
+        unit = audit.BINDER_UNIT
+        producer = (f'OBJTREE={self.root} {self.rust} {flags.split("=", 1)[1]} '
+                    f'--emit=llvm-bc={unit}.bc /common/{unit}.rs')
+        consumer = self.clang.replace(' -c ', ' ') + f' -c {unit}.m.bc -o {unit}.o'
+        return producer, consumer
+
+    def test_binder_off_and_preflight_do_not_require_fresh_binder(self):
+        self.assertEqual(self.configure('0').stdout.splitlines(), ['CLANG_AUTOFDO_PROFILE=prof'])
+        self.assertNotEqual(self.configure('x').returncode, 0)
+        self.assertNotEqual(self.configure('1', 'bad').returncode, 0)
+        producer, consumer = self.binder_stages()
+        self.assertNotEqual(self.configure('1').returncode, 0)  # cannot reuse remarks
+        self.save(audit.BINDER_CMD, producer + '; ' + consumer)
+        self.run_audit('--preflight', '--binder-remap')
+        with self.assertRaisesRegex(SystemExit, 'unexpected Binder experiment'):
+            self.run_audit()
+        self.save(audit.BINDER_CMD, self.rust + ' src.rs; ' + consumer)
+        self.run_audit()
+
+    def test_binder_only_rejects_mixed_stale_and_duplicate_commands(self):
+        producer, consumer = self.binder_stages()
+        for cmd, message in [
+                (producer, 'missing required compiler stage'),
+                (producer + '; ' + producer + '; ' + consumer, 'duplicate Binder'),
+                (self.rust + ' src.rs; ' + consumer, 'ambiguous Binder'),
+                (producer.replace(str(binder.MAP), '/old/map') + '; ' + consumer, 'ambiguous Binder'),
+                (producer.replace('-Zprofile-sample-use=prof', '-Zprofile-sample-use=old -Zprofile-sample-use=prof')
+                 + '; ' + consumer, 'rustc producer'),
+                (producer.replace('binder-remarks', 'previous') + '; ' + consumer, 'ambiguous Binder'),
+                ('echo ' + producer + '; ' + consumer, 'rustc producer'),
+                (producer.replace('.bc ', '.other.bc ') + '; ' + consumer, 'rustc producer'),
+                (producer + '; ' + consumer.replace('.m.bc', '.bc'), 'bitcode consumer'),
+                (producer + '; ' + consumer + ' -fprofile-sample-use=prof', 'duplicate AutoFDO'),
+                (producer + '; ' + consumer + ' -mllvm --sample-profile-remapping-file=m', 'misplaced Binder'),
+                (producer.replace('-Cremark=', '-Cllvm-args=-sample-profile-remapping-file=m -Cremark=')
+                 + '; ' + consumer, 'ambiguous Binder')]:
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(SystemExit, message):
+                self.save(audit.BINDER_CMD, cmd)
+                self.run_audit('--binder-remap')
+        self.save(audit.BINDER_CMD, producer + '; ' + consumer)
+        for option in ('--codegen llvm-args=', '--codegen=llvm-args='):
+            self.save('rust/.core.o.cmd', self.rust + f' -Zthreads=8 {option}-sample-profile-remapping-file=m src.rs')
+            with self.assertRaisesRegex(SystemExit, 'misplaced Binder'):
+                self.run_audit('--binder-remap')
+        self.save('rust/.core.o.cmd', self.rust + ' -Zthreads=8 src.rs')
+        for extra, message in [('-mllvm=-sample-profile-remapping-file=map', 'misplaced Binder'),
+                               ('-mllvm -regalloc-enable-advisor=release', 'mixed MLGO'),
+                               ('-falign-loops=16', 'mixed MLGO'), ('-mllvm -max-bytes-for-alignment=8', 'mixed MLGO')]:
+            with self.subTest(flag=extra), self.assertRaisesRegex(SystemExit, message):
+                self.save('mm/.filemap.o.cmd', self.clang + ' -fprofile-sample-use=prof ' + extra + ' src.c')
+                self.run_audit('--binder-remap')
+
+    def test_binder_final_uses_current_rustc_ir_remarks_and_profile(self):
+        producer, consumer = self.binder_stages()
+        self.save(audit.BINDER_CMD, producer + '; ' + consumer)
+        mapping = binder.read_map()
+        ir = ''.join(f'define void @{t}() !prof !7 {{\n}}\n' for t in mapping.values())
+        ir += '!7 = !{!"function_entry_count", i64 1}\n'
+        profile = ''.join(f'{s}:42:0\n' for s in mapping)
+        remarks = ''.join(f'--- !Analysis\nPass: sample-profile-impl\nName: AppliedSamples\nFunction: {t}\n'
+                          "Args:\n  - NumSamples: '12'\n...\n" for t in mapping.values())
+        directory = self.root / 'binder-remarks'
+        (directory / 'rust_binder.codegen.opt.yaml').touch()
+        with mock.patch.object(audit.subprocess, 'check_output', side_effect=[ir, ir, profile]) as run:
+            with self.assertRaisesRegex(SystemExit, 'missing positive AppliedSamples'):
+                self.run_audit('--binder-remap')
+            (directory / 'rust_binder.opt.opt.yaml').write_text(remarks)
+            self.run_audit('--binder-remap')
+        self.assertEqual(run.call_args_list[1].args[0][1], self.root / (audit.BINDER_UNIT + '.bc'))
+        output = (self.root / 'binder-autofdo.current.tsv').read_text()
+        self.assertEqual(len(binder.tsv_rows(mapping, output, [remarks])), 9)

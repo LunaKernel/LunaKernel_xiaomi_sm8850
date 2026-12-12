@@ -31,6 +31,10 @@ def arguments(tokens):
     for token in iterator:
         if token in ('-C', '-Z'):
             token += next(iterator)
+        elif token == '--codegen':
+            token = '-C' + next(iterator)
+        elif token.startswith('--codegen='):
+            token = '-C' + token.removeprefix('--codegen=')
         elif token == '--target':
             token += '=' + next(iterator)
         result.append(token)
@@ -52,6 +56,66 @@ def llvm_arguments(args, tool):
         elif tool == 'clang' and token.startswith('-mllvm='):
             result.append(token.removeprefix('-mllvm='))
     return result
+
+
+BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
+BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
+
+
+def check_binder_stage(enabled, relative, kind, wrappers, args, llvm, audit_dir):
+    options = [a.lstrip('-').partition('=')[0] for a in llvm]
+    remaps = [a for a, key in zip(llvm, options) if key == 'sample-profile-remapping-file']
+    remarks = [a for a in args if a.startswith(('-Cremark=', '-Zremark-dir='))]
+    if not enabled:
+        if remaps or (relative == BINDER_CMD and remarks):
+            return 'unexpected Binder experiment in baseline'
+        return
+    # This is a single-variable experiment, not the old combined C/Rust build.
+    advisors = ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')
+    if (any(key in advisors or 'align' in key for key in options)
+            or any(a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4' for a in args)):
+        return 'mixed MLGO or alignment experiment'
+    if 'sample-profile-file' in options or any(a.startswith(('-fprofile-remapping-file', '-fno-profile-sample-use'))
+                                               for a in args):
+        return 'unexpected profile override'
+    samples = [a for a in args if a.startswith(('-Zprofile-sample-use=', '-fprofile-sample-use='))]
+    if kind == 'clang-bitcode' and samples:
+        return 'duplicate AutoFDO on linked bitcode'
+    if relative == BINDER_CMD and kind == 'rustc':
+        from mi17_binder import MAP
+        if (remaps != ['-sample-profile-remapping-file=' + MAP.as_posix()]
+                or remarks != ['-Cremark=sample-profile-impl', '-Zremark-dir=' + (audit_dir / 'binder-remarks').as_posix()]):
+            return 'missing or ambiguous Binder remap or remarks'
+        if (any(not re.fullmatch(r'\w+=.*', w) for w in wrappers) or len(samples) != 1
+                or [a for a in args if a.startswith('--emit=llvm-bc')] != ['--emit=llvm-bc=' + BINDER_UNIT + '.bc']
+                or [a for a in args if a.endswith('.rs')] != [args[-1]]
+                or not pathlib.PurePosixPath(args[-1]).match(BINDER_UNIT + '.rs')):
+            return 'invalid Binder rustc producer'
+    elif remaps or remarks:
+        return 'misplaced Binder remap or remarks'
+    elif relative == BINDER_CMD and kind == 'clang-bitcode':
+        if ([pathlib.PurePosixPath(w).name for w in wrappers] not in ([], ['ccache'])
+                or args[-4:] != ['-c', BINDER_UNIT + '.m.bc', '-o', BINDER_UNIT + '.o']
+                or '-mgeneral-regs-only' not in args or '-mno-general-regs-only' in args):
+            return 'invalid Binder bitcode consumer'
+
+
+def audit_binder(root, toolchain, profile, audit_dir):
+    import mi17_binder as binder
+    mapping = binder.read_map()
+    tools = pathlib.Path(toolchain) / 'bin'
+    ir = subprocess.check_output([tools / 'llvm-dis', root / (BINDER_UNIT + '.bc'), '-o', '-'],
+                                 timeout=60, text=True)
+    directory = audit_dir / 'binder-remarks'
+    files = sorted(directory.glob('*.opt.yaml'))
+    if directory.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files):
+        raise ValueError('invalid Binder remark path')
+    rows = binder.ir_rows(mapping, ir, (p.read_text(encoding='utf-8') for p in files))
+    binder.verify_profile(mapping, rows, pathlib.Path(profile), tools / 'llvm-profdata')
+    with (audit_dir / 'binder-autofdo.current.tsv').open('w') as stream:
+        writer = csv.writer(stream, delimiter='\t', lineterminator='\n')
+        writer.writerow(binder.HEADER)
+        writer.writerows(rows)
 
 
 def audit_bitcode(root, toolchain, tune, report):
@@ -91,9 +155,13 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    binder = scope[-1:] == ['--binder-remap']
+    if binder:
+        scope.pop()
     if scope not in ([], ['--preflight']):
         raise SystemExit('unexpected compiler audit scope')
     root = pathlib.Path(root)
+    audit_dir = pathlib.Path(report).parent
     expected_layout = shlex.split(layout_flags)
     expected_autofdo = shlex.split(autofdo_flags)
     rows, issues = [], []
@@ -120,6 +188,8 @@ def main():
         paths = {root / path for path, _ in required}
     else:
         required.add((early_c, 'clang-c'))
+        if binder:
+            required.update({(BINDER_CMD, 'rustc'), (BINDER_CMD, 'clang-bitcode')})
         paths = root.rglob('.*.cmd')
     for path in sorted(paths):
         relative = path.relative_to(root).as_posix()
@@ -151,6 +221,11 @@ def main():
                 model = last(args, '-Ztune-cpu=' if tool == 'rustc' else '-mtune=')
                 sample = last(args, '-Zprofile-sample-use=' if tool == 'rustc' else '-fprofile-sample-use=')
                 llvm = llvm_arguments(args, tool)
+                issue = check_binder_stage(binder, relative, kind, tokens[:compiler], args, llvm, audit_dir)
+                if issue:
+                    issues.append(relative + ': ' + issue)
+                if binder and relative == BINDER_CMD and (relative, kind) not in required:
+                    issues.append(relative + ': unexpected or duplicate Binder compiler stage: ' + kind)
                 layout = [last(llvm, prefix) for prefix in
                           ('-enable-ext-tsp-block-placement=', '-ext-tsp-apply-without-profile=')]
                 autofdo = next((arg for arg in reversed(llvm) if arg.lstrip('-').partition('=')[0]
@@ -225,6 +300,11 @@ def main():
         print(kind, target, count)
     if issues:
         raise SystemExit('\n'.join(issues))
+    if binder and not scope:
+        try:
+            audit_binder(root, toolchain, profile, audit_dir)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise SystemExit('Binder AutoFDO audit failed: ' + str(exc)) from exc
     audit_bitcode(root, toolchain, tune,
                   pathlib.Path(report).with_name('llvm-target-attributes.current.tsv'))
 

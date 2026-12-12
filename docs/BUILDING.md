@@ -40,6 +40,8 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **性能实验与正式构建分开。** 先核对实际编译命令、Profile 生效记录和目标机器码，分别对照 Binder 映射、MLGO、对齐或内联，不能让预筛结果直接改写正式参数。热点收益、慢路径代价和证据等级见[运行时优化](PERFORMANCE.md)。
 
+**Binder 单变量候选。** [固定参数](../.env)中 `RUST_BINDER_REMAP=0` 为基线，不传映射或 remark 参数。经授权的独立实验提交才设为 `1`，以 `RUST_BINDER_REMAP_SHA256` 核对[映射](../patches/rust-binder-autofdo.map)，只给 `rust_binder_main.o` 的 rustc 传参。预检只查当次重编对象；全量[命令审计](../tools/audit_compile_commands.py)另查 Binder 生产与消费阶段、重复应用、参数外溢和 MLGO/对齐混入，结合新建的 `binder-remarks/`、本次 rustc bitcode 和原始 Profile 生成 `binder-autofdo.current.tsv`。九项有一项失效即失败，不自动改名或降级。回退时仅撤销启用提交，复核实际命令无残留。
+
 ## 小米 17 运行时对照
 
 仅在明确获准后操作指定 `pudding`（SM8850、OTA08、4 KiB、Enforcing）。先关闭第三方调度干预，启动满 5 分钟，屏幕常亮、供电和前台一致、无其他操作。用 Zig 0.14.1 编译一次，整个对照保留**同一静态程序、控制器和采集协议**。以下 `$RELEASE` 为独立确认过的完整 `uname -r`；不能用现场自动读值代替预期值。每版按相同顺序分别采集，不混入 v1 或旧调度配置。

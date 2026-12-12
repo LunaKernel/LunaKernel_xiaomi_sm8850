@@ -79,13 +79,30 @@ verify_autofdo_profile() {
     log_success "固定 AOSP AutoFDO profile 身份与 LLVM 格式检查通过"
 }
 
+configure_binder_remap() {
+    local map="${HOST_WORKSPACE_DIR}/patches/rust-binder-autofdo.map"
+    BINDER_AUDIT_ARGS=()
+    case "${RUST_BINDER_REMAP:?缺少 Binder 映射开关}" in
+        0) return 0 ;;
+        1) ;;
+        *) die "Binder 映射开关只能为 0 或 1" ;;
+    esac
+    [ -f "${map}" ] && [ ! -L "${map}" ] && \
+        [ "$(sha256_file "${map}")" = "${RUST_BINDER_REMAP_SHA256:?缺少 Binder 映射 pin}" ] || \
+        die "Binder AutoFDO 映射校验失败"
+    # 不接受已有目录；路径随构建变化，使 Kbuild 不复用上次 rustc 的优化记录。
+    mkdir "${AUDIT_DIR}/binder-remarks" || die "无法建立本次 Binder 优化记录目录"
+    MAKE_ARGS+=(RUSTFLAGS_rust_binder_main.o="-Cllvm-args=-sample-profile-remapping-file=${map} -Cremark=sample-profile-impl -Zremark-dir=${AUDIT_DIR}/binder-remarks")
+    BINDER_AUDIT_ARGS=(--binder-remap)
+}
+
 verify_autofdo_compile_commands() {
     python3 "${HOST_WORKSPACE_DIR}/tools/audit_compile_commands.py" \
         "${BUILD_DIR}" "${AUTOFDO_PROFILE}" "${SM8850_C_ARCH}" \
         "${SM8850_TUNE_CPU}" "${SM8850_RUST_FEATURES}" \
         "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" "${CI_TOOLCHAIN_DIR}" \
         "${KERNEL_EXTTSP_LLVM_FLAGS}" "${RUST_CORE_THREADS}" \
-        "${KERNEL_AUTOFDO_LLVM_FLAGS}" "$@"
+        "${KERNEL_AUTOFDO_LLVM_FLAGS}" "$@" "${BINDER_AUDIT_ARGS[@]}"
     if [ "${1:-}" = --preflight ]; then
         log_success "本次预编译的 C、Rust core、helper 与 bitcode 实际参数检查通过"
     else
@@ -1726,6 +1743,7 @@ AUDIT_DRIFT_COUNT=0
 
 verify_autofdo_profile
 MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}")
+configure_binder_remap
 
 log_step "生成 Android 16 GKI ${COMMON_VERSION} 配置"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" gki_defconfig
