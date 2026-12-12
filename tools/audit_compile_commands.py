@@ -58,6 +58,40 @@ def llvm_arguments(args, tool):
     return result
 
 
+MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
+MLGO_OUTPUTS = {unit + '.o' for unit in MLGO_UNITS.values()}
+MLGO_ADVISOR = '-regalloc-enable-advisor=release'
+
+
+def check_mlgo(enabled, relative, wrappers, tool, args, llvm, profile):
+    unit = MLGO_UNITS.get(relative)
+    advisors = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
+                ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
+    if advisors != ([MLGO_ADVISOR] if enabled and unit else []):
+        return 'missing, duplicate or misplaced MLGO advisor'
+    if (any('align' in flag.partition('=')[0] for flag in llvm)
+            or any(a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4' for a in args)):
+        return 'unexpected alignment flags'
+    if not unit:
+        if any(a == '-o' and b in MLGO_OUTPUTS for a, b in zip(args, args[1:])):
+            return 'misplaced MLGO output'
+        return
+    # 由固定 common 的 Profile 反推源文件，不能仅接受相同路径后缀。
+    common = profile.removesuffix('/gki/aarch64/afdo/kernel.afdo')
+    source = f'{common}/{unit}.c'
+    if (common == profile or tool != 'clang'
+            or [pathlib.PurePosixPath(w).name for w in wrappers] not in ([], ['ccache'])
+            or args[-4:] != ['-c', '-o', unit + '.o', source]
+            or args.count('-c') != 1 or args.count('-o') != 1
+            or [a for a in args if a.endswith(('.c', '.S', '.bc', '.o'))] != [unit + '.o', source]
+            or [a for a in args if a.startswith('--target=')] != ['--target=aarch64-linux-gnu']
+            or [a for a in args if a.startswith('-O')] != ['-O2']
+            or [a for a in args if a.startswith('-fprofile-sample-use=')] != ['-fprofile-sample-use=' + profile]
+            or '-mgeneral-regs-only' not in args or '-mno-general-regs-only' in args
+            or any(a.startswith(('@', '-Xclang', '-flto', '-emit-llvm', '-DMODULE')) for a in args)):
+        return 'invalid SLUB/dcache C producer'
+
+
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
 BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
 
@@ -70,11 +104,6 @@ def check_binder_stage(enabled, relative, kind, wrappers, args, llvm, audit_dir)
         if remaps or (relative == BINDER_CMD and remarks):
             return 'unexpected Binder remap or remarks while disabled'
         return
-    # New tuning flags need an audited object/stage scope before entering the build.
-    advisors = ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')
-    if (any(key in advisors or 'align' in key for key in options)
-            or any(a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4' for a in args)):
-        return 'mixed MLGO or alignment experiment'
     if 'sample-profile-file' in options or any(a.startswith(('-fprofile-remapping-file', '-fno-profile-sample-use'))
                                                for a in args):
         return 'unexpected profile override'
@@ -155,7 +184,12 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    mlgo = scope[-1:] == ['--slub-dcache-mlgo']
+    if mlgo:
+        scope.pop()
     binder = scope[-1:] == ['--binder-remap']
+    if mlgo and not binder:
+        raise SystemExit('SLUB/dcache MLGO requires Binder remap')
     if binder:
         scope.pop()
     if scope not in ([], ['--preflight']):
@@ -175,6 +209,7 @@ def main():
         ('rust/.kernel.o.cmd', 'rustc'),
         ('rust/.kernel.o.cmd', 'clang-bitcode'),
     }
+    required.update((path, 'clang-c') for path in MLGO_UNITS)
     # Fixed Kbuild paths deliberately compiled without AutoFDO. Bitcode has
     # already received the profile in its Rust/C producer, before llvm-link.
     no_profile_dirs = ('arch/arm64/kernel/pi/', 'arch/arm64/kernel/vdso/',
@@ -196,7 +231,10 @@ def main():
         for line in path.read_text(errors='replace').splitlines():
             if not line.startswith(('savedcmd_', 'cmd_')) or ' := ' not in line:
                 continue
-            for tokens in stages(line.split(' := ', 1)[1]):
+            key, command = line.split(' := ', 1)
+            if relative in MLGO_UNITS and key.split('_', 1)[1] != MLGO_UNITS[relative] + '.o':
+                issues.append(relative + ': mismatched SLUB/dcache saved target')
+            for tokens in stages(command):
                 compiler = next((i for i, token in enumerate(tokens)
                                  if pathlib.Path(token).name in ('clang', 'rustc')), None)
                 if compiler is None:
@@ -205,6 +243,12 @@ def main():
                 args = arguments(tokens[compiler + 1:])
                 target = last(args, '--target=').removeprefix('--target=') or 'host'
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
+                llvm = llvm_arguments(args, tool)
+                issue = check_mlgo(mlgo, relative, tokens[:compiler], tool, args, llvm, profile)
+                if issue:
+                    issues.append(relative + ': ' + issue)
+                if relative in MLGO_UNITS and (relative, 'clang-c') not in required:
+                    issues.append(relative + ': duplicate SLUB/dcache compiler stage')
                 if tool == 'clang' and '-c' not in args and '-emit-llvm' not in args:
                     continue
                 kind = 'rustc' if tool == 'rustc' else ('clang-asm' if source.endswith('.S')
@@ -220,7 +264,6 @@ def main():
                 isa = last(args, '-Ctarget-feature=' if tool == 'rustc' else '-march=')
                 model = last(args, '-Ztune-cpu=' if tool == 'rustc' else '-mtune=')
                 sample = last(args, '-Zprofile-sample-use=' if tool == 'rustc' else '-fprofile-sample-use=')
-                llvm = llvm_arguments(args, tool)
                 issue = check_binder_stage(binder, relative, kind, tokens[:compiler], args, llvm, audit_dir)
                 if issue:
                     issues.append(relative + ': ' + issue)

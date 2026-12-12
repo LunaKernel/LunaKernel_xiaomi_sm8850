@@ -96,13 +96,26 @@ configure_binder_remap() {
     BINDER_AUDIT_ARGS=(--binder-remap)
 }
 
+configure_slub_dcache_mlgo() {
+    MLGO_AUDIT_ARGS=()
+    case "${SM8850_SLUB_DCACHE_MLGO:?缺少 SLUB/dcache MLGO 开关}" in
+        0) return 0 ;;
+        1) ;;
+        *) die "SLUB/dcache MLGO 开关只能为 0 或 1" ;;
+    esac
+    [ "${RUST_BINDER_REMAP}" = 1 ] || die "SLUB/dcache MLGO 须叠加在 Binder 映射基线上"
+    # 递归 make 在编译规则内展开完整目标名，不向其他同名对象或 Rust 后端传参。
+    MAKE_ARGS+=('CFLAGS_KERNEL=$(if $(filter mm/slub.o fs/dcache.o,$@),-mllvm -regalloc-enable-advisor=release)')
+    MLGO_AUDIT_ARGS=(--slub-dcache-mlgo)
+}
+
 verify_autofdo_compile_commands() {
     python3 "${HOST_WORKSPACE_DIR}/tools/audit_compile_commands.py" \
         "${BUILD_DIR}" "${AUTOFDO_PROFILE}" "${SM8850_C_ARCH}" \
         "${SM8850_TUNE_CPU}" "${SM8850_RUST_FEATURES}" \
         "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" "${CI_TOOLCHAIN_DIR}" \
         "${KERNEL_EXTTSP_LLVM_FLAGS}" "${RUST_CORE_THREADS}" \
-        "${KERNEL_AUTOFDO_LLVM_FLAGS}" "$@" "${BINDER_AUDIT_ARGS[@]}"
+        "${KERNEL_AUTOFDO_LLVM_FLAGS}" "$@" "${BINDER_AUDIT_ARGS[@]}" "${MLGO_AUDIT_ARGS[@]}"
     if [ "${1:-}" = --preflight ]; then
         log_success "本次预编译的 C、Rust core、helper 与 bitcode 实际参数检查通过"
     else
@@ -1744,6 +1757,7 @@ AUDIT_DRIFT_COUNT=0
 verify_autofdo_profile
 MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}")
 configure_binder_remap
+configure_slub_dcache_mlgo
 
 log_step "生成 Android 16 GKI ${COMMON_VERSION} 配置"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" gki_defconfig
@@ -1918,7 +1932,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/sched/fair.o mm/filemap.o fs/f2fs/node.o -j"${BUILD_JOBS}"
+    kernel/sched/fair.o mm/filemap.o fs/f2fs/node.o mm/slub.o fs/dcache.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight
 cp -f "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" \
     "${AUDIT_DIR}/autofdo-compile-commands.preflight.tsv"

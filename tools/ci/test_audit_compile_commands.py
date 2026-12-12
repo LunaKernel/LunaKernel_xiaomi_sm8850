@@ -14,10 +14,13 @@ import mi17_binder as binder
 
 
 class CompilerAuditTests(unittest.TestCase):
+    mlgo_units = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.profile = '/common/gki/aarch64/afdo/kernel.afdo'
         self.unit = 'arch/arm64/kernel/pi/map_range'
         self.record = 'arch/arm64/kernel/pi/.map_range.o.cmd'
         layout = '-enable-ext-tsp-block-placement=1 -ext-tsp-apply-without-profile=0'
@@ -34,13 +37,20 @@ class CompilerAuditTests(unittest.TestCase):
             self.save(name, self.clang + ' -fprofile-sample-use=prof src.c')
         self.save('rust/.kernel.o.cmd', rust + ' src.rs; ' + self.clang + ' src.bc')
         self.save('rust/.core.o.cmd', rust + ' -Zthreads=8 src.rs')
-        self.argv = ['audit', str(self.root), 'prof', 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
+        for record, unit in self.mlgo_units.items():
+            self.save(record, self.producer(unit))
+        self.argv = ['audit', str(self.root), self.profile, 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
+
+    def producer(self, unit, extra=''):
+        return (self.clang.replace(' -c ', ' ') + ' -O2 -fprofile-sample-use=prof ' + extra
+                + f' -c -o {unit}.o /common/{unit}.c')
 
     def save(self, name, cmd):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('savedcmd_obj := ' + cmd + '\n')
+        target = self.mlgo_units[name] + '.o' if name in self.mlgo_units else 'obj'
+        path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
 
     def run_audit(self, *flags):
         with mock.patch.object(sys, 'argv', [*self.argv, *flags]), mock.patch.object(audit, 'audit_bitcode'), \
@@ -135,11 +145,66 @@ class CompilerAuditTests(unittest.TestCase):
                 self.run_audit('--binder-remap')
         self.save('rust/.core.o.cmd', self.rust + ' -Zthreads=8 src.rs')
         for extra, message in [('-mllvm=-sample-profile-remapping-file=map', 'misplaced Binder'),
-                               ('-mllvm -regalloc-enable-advisor=release', 'mixed MLGO'),
-                               ('-falign-loops=16', 'mixed MLGO'), ('-mllvm -max-bytes-for-alignment=8', 'mixed MLGO')]:
+                               ('-mllvm -regalloc-enable-advisor=release', 'misplaced MLGO'),
+                               ('-falign-loops=16', 'alignment'), ('-mllvm -max-bytes-for-alignment=8', 'alignment')]:
             with self.subTest(flag=extra), self.assertRaisesRegex(SystemExit, message):
                 self.save('mm/.filemap.o.cmd', self.clang + ' -fprofile-sample-use=prof ' + extra + ' src.c')
                 self.run_audit('--binder-remap')
+
+    def test_mlgo_make_scope_and_rollback(self):
+        source = (binder.MAP.parent / 'build.sh').read_text()
+        script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
+        MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 RUST_BINDER_REMAP=$2
+        configure_slub_dcache_mlgo
+        echo "audit:${MLGO_AUDIT_ARGS[*]}"
+        make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
+        '''
+        (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o fs/slub.o rust/kernel.o\n'
+                                            '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
+
+        def probe(switch, binder_switch='1'):
+            return subprocess.run(['bash', '-c', script, 'probe', switch, binder_switch], cwd=self.root,
+                                  capture_output=True, text=True, timeout=10)
+
+        flags = '-mllvm -regalloc-enable-advisor=release'
+        for switch, opt, arg in [('0', '', ''), ('1', flags, '--slub-dcache-mlgo')]:
+            result = probe(switch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ['audit:' + arg, 'mm/slub.o:' + opt,
+                             'fs/dcache.o:' + opt, 'fs/slub.o:', 'rust/kernel.o:'])
+        self.assertNotEqual(probe('1', '0').returncode, 0)
+        self.assertNotEqual(probe('2').returncode, 0)
+
+    def test_mlgo_requires_two_exact_producers_on_top_of_binder(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo')
+        opt = '-mllvm -regalloc-enable-advisor=release'
+        with self.assertRaisesRegex(SystemExit, 'requires Binder'):
+            self.run_audit('--preflight', flags[1])
+        for record, unit in self.mlgo_units.items():
+            self.save(record, self.producer(unit, opt))
+        self.run_audit('--preflight', *flags)
+        with self.assertRaisesRegex(SystemExit, 'misplaced MLGO'):
+            self.run_audit('--preflight', flags[0])
+        for record, unit in self.mlgo_units.items():
+            cmd = self.producer(unit, opt)
+            for bad, error in [('', 'missing required'), (cmd + '; ' + cmd, 'duplicate SLUB'),
+                               (cmd.replace(opt, ''), 'MLGO advisor'), (cmd.replace(opt, opt + ' ' + opt), 'MLGO advisor'),
+                               (cmd.replace('release', 'default'), 'MLGO advisor'),
+                               (cmd.replace('-O2', '-O3'), 'C producer'), ('echo ' + cmd, 'C producer'),
+                               (cmd.replace('-mgeneral-regs-only', ''), 'C producer'),
+                               (cmd.replace(unit + '.o', 'other.o'), 'C producer'),
+                               (cmd.replace(unit + '.c', 'other.c'), 'C producer')]:
+                self.save(record, bad)
+                for scope in [('--preflight',), ()]:
+                    with self.subTest(cmd=bad, scope=scope), self.assertRaisesRegex(SystemExit, error):
+                        self.run_audit(*scope, *flags)
+            self.save(record, cmd)
+        for bad in [self.rust + ' -Cllvm-args=--regalloc-enable-advisor=release src.rs',
+                    self.clang + ' -mllvm=-regalloc-enable-advisor=release src.bc',
+                    'clang -mllvm -enable-ml-inliner=release runner.c -o runner']:
+            self.save('other/.leak.o.cmd', bad)
+            with self.assertRaisesRegex(SystemExit, 'misplaced MLGO'):
+                self.run_audit(*flags)
 
     def test_binder_final_uses_current_rustc_ir_remarks_and_profile(self):
         producer, consumer = self.binder_stages()
@@ -157,6 +222,10 @@ class CompilerAuditTests(unittest.TestCase):
                 self.run_audit('--binder-remap')
             (directory / 'rust_binder.opt.opt.yaml').write_text(remarks)
             self.run_audit('--binder-remap')
+            for record, unit in self.mlgo_units.items():
+                self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
+            run.side_effect = [ir, profile]
+            self.run_audit('--binder-remap', '--slub-dcache-mlgo')
         self.assertEqual(run.call_args_list[1].args[0][1], self.root / (audit.BINDER_UNIT + '.bc'))
         output = (self.root / 'binder-autofdo.current.tsv').read_text()
         self.assertEqual(len(binder.tsv_rows(mapping, output, [remarks])), 9)
