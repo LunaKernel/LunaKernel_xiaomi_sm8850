@@ -2,6 +2,8 @@
 
 本文按产物记录状态，不把 CI 成功、Telegram 送达或静态 OTA 核验写成真机验收。`accepted` 只表示用户已在对应设备和 OTA 上确认该 **同一 Image**；其余均为 `awaiting-device`。
 
+[性能对照](PERFORMANCE.md)中的基线、实验镜像和单项性能结论不改变此表状态。性能比较也须绑定实际版本与 OTA，不以功能验收推断加速。
+
 ## 已验收基准
 
 - 项目提交：`1d3c30f1945ad2c70bbf084886339649b3017123`；Image SHA-256：`2bdae1def07346f10da42449130fa00f26a660eabf2415198a9c671464b9f124`；产物目录：`kernel_out/luna-xiaomi17-g1d3c30f1-20261031-0332/`，审计目录：`work/audit/luna-xiaomi17-g1d3c30f1-20261031-0332/`。

@@ -63,6 +63,10 @@ CI 通过后先交付 Telegram，新 Image 为 `awaiting-device`。仅用户对�
 
 真机核对启动完成、预期模块加载、关键硬件、Binder、KernelSU/SUSFS/BBG、SELinux/LSM、BPF 和 IPSet。记录 `uname -a`、`/proc/version`、槽位、bootconfig/cmdline、verified boot 与设备日志（dmesg、logcat、pstore）；排查 panic、Oops、watchdog 及持续严重错误。隐藏环境的 green/locked 属性不能单独证明启动状态。
 
+### 运行时性能
+
+优化以相同有效工作量的累计运行成本为准。允许有量化净收益的轻微冷路径取舍，不用静态体积、编译耗时或组合跑分替代单项证据。自动预筛不得静默改变正式编译输入。按[性能判据](PERFORMANCE.md)验证并保留可独立回退的边界；不放宽既有来源、启动、模块、安全或交付门禁。
+
 ## 7. 提交规范
 
 提交按可回退的逻辑单元拆分；标题、来源和验证要求见[贡献说明](CONTRIBUTING.md)。放宽目标 OTA 闭包、关闭安全/调试能力、扩大来源或改变 Image-only 边界前，先说明影响并取得用户确认。

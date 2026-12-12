@@ -31,7 +31,7 @@ Luna Kernel 是为小米 17（`pudding`）HyperOS 4 / Android 17 打造的 4 KiB
 - Baseband Guard，保护基带及关键块设备写入口。
 - IPSet 7.24 内核支持与独立 KernelSU 用户态模块；用户态模块在 [extra-modules](https://github.com/LunaKernel/extra-modules) 独立构建和交付。
 - Rust Binder 内置，屏蔽 ROM 同名模块；保留 seccomp、CFI、BPF JIT、FUSE BPF、pKVM guest、BBR v1 与 FQ 等能力。
-- Oryon-1 调度、固定 SM8850 ISA、AutoFDO 与仅对有 profile 函数启用的 ExtTSP；保持 O2 和 `LTO_NONE`。
+- Oryon-1 编译调优、固定 SM8850 ISA、AutoFDO 与仅对有 profile 函数启用的 ExtTSP；以 `-O2` 为主，保持 `LTO_NONE`。
 - 回移 AOSP、Linux stable 和 mainline 中当前基线仍缺少的文件系统、内存、调度、块层、网络与安全修复。
 
 完整回移来源与顺序见 [`patches/backports/`](patches/backports/)；独立回移可单独审计和回退。
@@ -48,6 +48,7 @@ Luna Kernel 是为小米 17（`pudding`）HyperOS 4 / Android 17 打造的 4 KiB
 
 - [项目协作约束](docs/PROJECT_RULES.md)
 - [CI 构建、输入与验证方法](docs/BUILDING.md)
+- [运行时优化：累计成本、热冷路径取舍与任务清单](docs/PERFORMANCE.md)
 - [验证记录](docs/VALIDATION.md)
 - [贡献与回移维护](docs/CONTRIBUTING.md)
 - [安全问题](docs/SECURITY.md)
