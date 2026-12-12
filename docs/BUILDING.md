@@ -60,7 +60,11 @@ python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mo
 python3 tools/mi17_bench.py --summarize "${BASE[@]}"
 python3 tools/mi17_bench.py --compare "${BASE[@]}" --new "${NEW[@]}"
 python3 tools/mi17_bench.py --compare "$UI_BASE" --new "$UI_NEW"
+# 离线：也可各给一个原始证据 ZIP，按模式读完整组；dynamic、diag 同理
+python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 ```
+
+**离线重放。** ZIP 读取 `evidence/device/mi17-<模式>-*.json`，核对归档内程序和控制器与记录的 SHA-256，不执行归档中的脚本。另行核对归档来源和整包摘要。`all-valid` 是所有有效批次的 `Σ耗时 / Σ操作数`，`runs` 列出各进程均值；wall 和 thread 分开。分布不一致时另列 `matched`，不为混合路径的描述值计算改善率。`slow` 为批均值严格超过本组本口径批中位数 1.25 倍的批数/总批数；`extra` 是这些批次相对该中位数的超额耗时除以**全部**操作数，单位 ns/op，已计入累计成本。阈值用于解释长尾，不是剔除或放行条件。动态模式列批首频点分布与首尾频点不同的批数，不等于驻留时间。
 
 **隔离与恢复。** 每次微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，校验 SHA-256 后 `chmod 700`，执行完复核再删除。`su` 读环境；`fixed` 和 `diag` 另用 [控制器](../tools/mi17_control.sh) 核对暂停的子进程，对其 `renice -n -10`，把 policy0/6 的上下限临时收窄到 2496000/2880000 kHz，不提高原上限。设备端在退出、异常和 HUP/INT/TERM 时恢复并回读两簇原始 min/max，宿主复核前后快照。控制器本身遭 SIGKILL 等情形无法靠 trap 保证恢复，断连须先核实原值，异常立即停止，不盲目重试。`dynamic` 保持 WALT 和 nice 0，保留变频批次，不能解释为同频收益。两者都为普通调度，绑 CPU4/7；同簇对端 5/6，跨簇 7/4。亲和性和优先级随进程退出，不改 governor、温控、THP、ZRAM 配置或清缓存。
 

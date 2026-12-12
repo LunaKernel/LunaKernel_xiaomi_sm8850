@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Record or compare Xiaomi 17 runs; fixed microbenchmarks and dynamic WALT are separate cohorts."""
 import argparse
+from collections import Counter
 import csv
 import datetime
 import hashlib
@@ -13,6 +14,7 @@ import shlex
 import statistics
 import subprocess
 import time
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BINARY = ROOT / 'work/tools/luna-mi17-bench-v2'
@@ -316,47 +318,93 @@ def record(args, first=None):
     return data
 
 
-def matched(runs, cpu, test, dynamic=False, by_fault=True, metric='wall_ns'):
-    # 每轮至少 5 批匹配，且各轮等权。大页成功、回退和混合批次不能互相替代。
-    bins = []
-    for samples in runs:
-        groups = {}
+def batch_groups(runs, cpu, test, dynamic=False, by_fault=True):
+    # 每个进程保留完整有效批次；同频、同路径子集只用于单独的可比口径。
+    groups = {}
+    for i, samples in enumerate(runs):
         for r in range(1, 12):
             row = samples[cpu, test, r]
-            if not usable(row, test):
-                continue
             khz = row['khz_before']
-            if dynamic or (khz > 0 and khz == row['khz_after']):
-                faults = row['minflt'] / row['n'] if by_fault and test.startswith(('fault_', 'touch_')) else None
-                value = row[metric] if metric.startswith('p9') else row[metric] / row['n']
-                groups.setdefault((0 if dynamic else khz, faults), []).append(value)
-        bins.append(groups)
-    keys = set.intersection(*(set(g) for g in bins))
-    if not keys:
+            if not usable(row, test) or (not dynamic and (khz <= 0 or khz != row['khz_after'])):
+                continue
+            faults = row['minflt'] / row['n'] if by_fault and test.startswith(('fault_', 'touch_')) else None
+            key = (0 if dynamic else khz, faults)
+            if key not in groups:
+                groups[key] = [[] for _ in runs]
+            groups[key][i].append(row)
+    return groups
+
+
+def select_path(groups):
+    if not groups:
         return None
-    key = max(keys, key=lambda k: (min(len(g[k]) for g in bins), k))
-    counts = [len(g[key]) for g in bins]
-    if min(counts) < 5:
+    key = max(groups, key=lambda k: (min(map(len, groups[k])), k))
+    return key if min(map(len, groups[key])) >= 5 else None
+
+
+def run_medians(batches, metric):
+    return [statistics.median(b[metric] if metric.startswith('p9') else b[metric] / b['n'] for b in run)
+            for run in batches]
+
+
+def matched(runs, cpu, test, dynamic=False, by_fault=True, metric='wall_ns'):
+    groups = batch_groups(runs, cpu, test, dynamic, by_fault)
+    key = select_path(groups)
+    if key is not None:
+        return key, list(map(len, groups[key])), run_medians(groups[key], metric)
+
+
+def cumulative(batches, metric):
+    # 慢批阈值只用于解释均值，不丢弃慢批，也不把各批分位数合成全局分位数。
+    if metric not in ('wall_ns', 'thread_ns'):
+        raise ValueError('cumulative cost requires a total time counter')
+    if not batches or min(map(len, batches)) < 5:
         return None
-    return key, counts, [statistics.median(g[key]) for g in bins]
+    rows = [b for run in batches for b in run]
+    ops = sum(b['n'] for b in rows)
+    typical = statistics.median(b[metric] / b['n'] for b in rows)
+    slow = [b for b in rows if b[metric] > 1.25 * typical * b['n']]
+    return dict(ns=sum(b[metric] for b in rows) / ops, ops=ops, batches=len(rows), slow=len(slow),
+                extra_ns=sum(b[metric] - typical * b['n'] for b in slow) / ops,
+                runs=[sum(b[metric] for b in run) / sum(b['n'] for b in run) for run in batches])
+
+
+def report_clocks(name, batches, split):
+    # 两个端点不是频率驻留时间；不滤掉跨频批次。
+    for group, subset in (('base', batches[:split]), ('new', batches[split:])):
+        if subset:
+            rows = [b for run in subset for b in run]
+            before = Counter(b['khz_before'] for b in rows)
+            changed = sum(b['khz_before'] != b['khz_after'] for b in rows)
+            print(f'{name:30} {group} kHz at start={dict(sorted(before.items()))} changed={changed}/{len(rows)}')
+
+
+def report_cost(name, scope, batches, split, allow_delta):
+    def describe(cost):
+        if cost is None:
+            return 'insufficient'
+        return (f"{cost['ns']:.2f} ns/op ops={cost['ops']} slow={cost['slow']}/{cost['batches']} "
+                f"extra={cost['extra_ns']:.2f} runs={[round(v, 2) for v in cost['runs']]}")
+
+    for metric in ('wall_ns', 'thread_ns'):
+        a = cumulative(batches[:split], metric)
+        line = f'{name:30} {metric:10} {scope} base={describe(a)}'
+        if split < len(batches):
+            b = cumulative(batches[split:], metric)
+            line += f' new={describe(b)}'
+            if allow_delta and a and b:
+                line += f" ({100 * (1 - b['ns'] / a['ns']):+.2f}%)"
+        print(line)
 
 
 def show_fault_paths(rows, cpu, test, mode, split):
-    # 仅解释为何不能整组配对。不按耗时删除运行或把不同路径合并成一个百分比。
-    paths = {}
-    for i, samples in enumerate(rows):
-        for r in range(1, 12):
-            x = samples[cpu, test, r]
-            if not usable(x, test) or (mode != 'dynamic' and x['khz_before'] != x['khz_after']):
-                continue
-            key = (0 if mode == 'dynamic' else x['khz_before'], x['minflt'] / x['n'])
-            paths.setdefault(key, [[] for _ in rows])[i].append(x['wall_ns'] / x['n'])
+    paths = batch_groups(rows, cpu, test, mode == 'dynamic')
     for (khz, faults), batches in sorted(paths.items()):
-        if max(map(len, batches)) < 5:
-            continue
-        medians = [round(statistics.median(v), 2) if len(v) >= 5 else None for v in batches]
+        medians = [round(statistics.median(b['wall_ns'] / b['n'] for b in run), 2) if len(run) >= 5 else None
+                   for run in batches]
         clock = f'@{khz}kHz' if khz else 'WALT'
-        print(f'  {clock} faults/op={faults:g}, diagnostic ns/op only; base={medians[:split]} new={medians[split:]}')
+        print(f'  {clock} faults/op={faults:g}, diagnostic ns/op only; base={medians[:split]} new={medians[split:]} '
+              f'n={list(map(len, batches))}')
 
 
 def paired_cost(rows, cpu, left, right, metric):
@@ -431,22 +479,36 @@ def compare(base, new=None, thp_experiment=False):
     if mode == 'diag':
         report_diag(rows, len(base))
     print(mode, 'ns/op; MAD% across independent runs; positive delta = lower latency')
+    if mode != 'legacy':
+        print('all-valid/matched: total ns / ops; slow > 1.25x group batch median; '
+              'extra = slow excess over median / all ops (ns/op); runs = per-process means')
     for cpu in (4, 7):
         for test in SUITES[mode]:
             name = f'{cpu}:{test}'
             if len({s[cpu, test, r]['n'] for s in rows for r in range(12)}) != 1:
                 raise ValueError('batch sizes changed')
+            paths = batch_groups(rows, cpu, test, mode == 'dynamic', not thp_experiment)
+            key = select_path(paths)
+            if mode != 'legacy':
+                # 即使路径不匹配也保留实际分布，不把不同缺页路径的混合值当成同路径收益。
+                included = [[b for path in paths.values() for b in path[i]] for i in range(len(rows))]
+                if mode == 'dynamic':
+                    report_clocks(name, included, len(base))
+                if len(paths) > 1 or key is None:
+                    report_cost(name, 'all-valid (descriptive)', included, len(base), False)
+            if test.startswith(('fault_', 'touch_')) and (len(paths) > 1 or key is None or thp_experiment):
+                show_fault_paths(rows, cpu, test, mode, len(base))
+            if key is None:
+                print(f'{name:30} insufficient matching batches')
+                continue
+            khz, faults = key
+            batches = paths[key]
+            counts = list(map(len, batches))
             metrics = ['wall_ns', 'thread_ns']
             if test in TAIL and mode != 'legacy':
                 metrics += ['p95_ns', 'p99_ns']
             for metric in metrics:
-                match = matched(rows, cpu, test, mode == 'dynamic', not thp_experiment, metric)
-                if not match:
-                    print(f'{name:30} insufficient matching batches')
-                    if test.startswith(('fault_', 'touch_')):
-                        show_fault_paths(rows, cpu, test, mode, len(base))
-                    break
-                (khz, faults), counts, medians = match
+                medians = run_medians(batches, metric)
                 a = statistics.median(medians[:len(base)])
                 delta = ''
                 if new:
@@ -456,6 +518,9 @@ def compare(base, new=None, thp_experiment=False):
                 clock = f'@{khz}kHz' if khz else 'WALT (all clocks)'
                 print(f'{name:30} {metric:10} {a:11.2f} MAD {mad(medians[:len(base)]):5.2f}%{delta} '
                       f'{clock}{path} n={counts};', [round(x, 2) for x in medians])
+            if mode != 'legacy':
+                scope = 'matched' if len(paths) > 1 else 'all-valid'
+                report_cost(name, scope, batches, len(base), True)
 
 
 def mad(values):
@@ -488,6 +553,31 @@ def record_series(args):
     return results
 
 
+def load_runs(paths, mode):
+    if not mode:
+        return [json.loads(p.read_text(encoding='utf-8')) for p in paths]
+    if len(paths) != 1 or mode not in ('fixed', 'dynamic', 'diag'):
+        raise ValueError('archive replay requires one ZIP per group and fixed, dynamic or diag mode')
+    # 只读本模式的整组记录，不解压或运行归档内的代码。
+    with zipfile.ZipFile(paths[0]) as archive:
+        names = archive.namelist()
+        if len(set(names)) != len(names):
+            raise ValueError('duplicate archive member')
+        def read(name):
+            if name not in names or archive.getinfo(name).file_size > 4 * 1024 * 1024:
+                raise ValueError(f'missing or oversized archive member: {name}')
+            return archive.read(name)
+        files = sorted(n for n in names if n.startswith(f'evidence/device/mi17-{mode}-') and n.endswith('.json'))
+        if not 3 <= len(files) <= 9:
+            raise ValueError(f'expected 3-9 archived runs for {mode}')
+        program = hashlib.sha256(read(binary(mode).relative_to(ROOT).as_posix())).hexdigest()
+        control = hashlib.sha256(read(CONTROL.relative_to(ROOT).as_posix())).hexdigest()
+        runs = [json.loads(read(name)) for name in files]
+        if any((x['mode'], x['binary_sha256'], x['controller_sha256']) != (mode, program, control) for x in runs):
+            raise ValueError('archived mode, binary or controller mismatch')
+        return runs
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adb', default='adb')
@@ -499,7 +589,7 @@ if __name__ == '__main__':
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
     parser.add_argument('--mode', choices=('fixed', 'dynamic', 'diag', 'ui'),
-                        help='fixed and diag temporarily clamp both clusters; ui force-stops Settings and sends Home/swipe')
+                        help='record: fixed/diag clamp both clusters, ui controls Settings; offline: select ZIP cohort')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
     args = parser.parse_args()
     if args.serial:
@@ -515,13 +605,11 @@ if __name__ == '__main__':
             mi17_ui.record_ui(connection(args), ui_snapshot, ROOT, args.runs)
         else:
             compare(record_series(args))
-    elif bool(args.compare) != bool(args.new) or args.mode or args.release:
-        parser.error('use --summarize RUN... or --compare BASE... --new NEW...')
+    elif bool(args.compare) != bool(args.new) or args.mode == 'ui' or args.release:
+        parser.error('use --summarize RUN... or --compare BASE... --new NEW...; specify --mode only for ZIPs')
     else:
-        def load(paths):
-            return [json.loads(p.read_text(encoding='utf-8')) for p in paths]
-        base = load(args.summarize or args.compare)
-        new = load(args.new) if args.new else None
+        base = load_runs(args.summarize or args.compare, args.mode)
+        new = load_runs(args.new, args.mode) if args.new else None
         if 'component' in base[0]:
             import mi17_ui
             if not new or len(base) != 1 or len(new) != 1 or args.thp_experiment:

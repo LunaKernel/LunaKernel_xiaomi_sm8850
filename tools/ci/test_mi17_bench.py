@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 import contextlib
+import hashlib
 import io
+import json
 import pathlib
 import re
 import shutil
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import mi17_bench as bench
@@ -139,6 +142,68 @@ class ControlledTests(unittest.TestCase):
                           dict(after=self.info | {bench.BATTERY+'temp': '290'}), dict(controller_sha256='x')):
                 with self.assertRaises(ValueError):
                     bench.compare(runs[:2] + [runs[-1] | delta])
+
+    def test_archive_replay_reads_whole_mode_and_checks_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'evidence.zip'
+            runs = [dict(mode='fixed', binary_sha256=hashlib.sha256(b'bin').hexdigest(),
+                         controller_sha256=hashlib.sha256(b'ctl').hexdigest(), start_utc=i) for i in range(5)]
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('work/tools/luna-mi17-bench-v2', b'bin')
+                z.writestr('tools/mi17_control.sh', b'ctl')
+                z.writestr('evidence/device/mi17-dynamic-1.json', 'unrelated')
+                for i in reversed(range(5)):
+                    z.writestr(f'evidence/device/mi17-fixed-{i}.json', json.dumps(runs[i]))
+            self.assertEqual(bench.load_runs([path], 'fixed'), runs)
+            with self.assertRaisesRegex(ValueError, 'archived runs'):
+                bench.load_runs([path], 'diag')
+            with zipfile.ZipFile(path, 'a') as z:
+                z.writestr('evidence/device/mi17-fixed-5.json', json.dumps(runs[0] | {'controller_sha256': 'bad'}))
+            with self.assertRaisesRegex(ValueError, 'controller mismatch'):
+                bench.load_runs([path], 'fixed')
+
+    def test_cumulative_uses_operations_and_keeps_slow_batches(self):
+        batches = [[dict(n=2, wall_ns=200, thread_ns=80) for _ in range(5)] for _ in range(2)]
+        batches[1].append(dict(n=5, wall_ns=1000, thread_ns=200))
+        self.assertEqual(bench.cumulative(batches, 'wall_ns'),
+                         dict(ns=120, ops=25, batches=11, slow=1, extra_ns=20, runs=[100, 2000/15]))
+        self.assertEqual(bench.cumulative(batches, 'thread_ns')['slow'], 0)
+        with self.assertRaises(ValueError):
+            bench.cumulative(batches, 'p99_ns')
+        self.assertIsNone(bench.cumulative([batches[0][:4], batches[1]], 'wall_ns'))
+
+    def test_replay_reports_all_paths_without_spurious_delta(self):
+        def make(i):
+            raw = self.csv('dynamic', i)
+            for r in range(12):
+                # 预热尖峰不可计入；新组含一次跨频慢批，缺页路径均不同。
+                old = f'{r},7,fault_256k_default,10,{500+i},300,0,2880000,2880000,1,'
+                wall = 99999 if not r else (2000 if r == 1 and i >= 3 else 1000)
+                faults = 2 if i >= 3 else 1
+                raw = raw.replace('\n' + old, f'\n{r},7,fault_256k_default,10,{wall},300,0,2880000,800000,{faults},')
+            return dict(start_utc=str(i), binary_sha256='same', controller_sha256='same', mode='dynamic',
+                        before=self.info, after=dict(self.info, uptime='370'), csv=raw, complete=True)
+
+        base, new = [make(i) for i in range(3)], [make(i) for i in range(3, 6)]
+        def report(thp=False):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bench.compare(base, new, thp)
+            return '\n'.join(line for line in out.getvalue().splitlines() if line.startswith('7:fault_256k_default'))
+        text = report()
+        self.assertIn('new kHz at start={2880000: 33} changed=33/33', text)
+        self.assertIn('all-valid (descriptive) base=100.00 ns/op ops=330 slow=0/33', text)
+        self.assertIn('new=109.09 ns/op ops=330 slow=3/33 extra=9.09', text)
+        self.assertIn('insufficient matching', text)
+        self.assertNotIn('%', text)
+        self.assertIn('(-9.09%)', report(True))
+        for run in new:
+            for r in range(2, 7):
+                prefix = f'{r},7,fault_256k_default,10,1000,300,0,2880000,800000,'
+                run['csv'] = run['csv'].replace(prefix + '2,', prefix + '1,')
+        text = report()
+        self.assertIn('all-valid (descriptive)', text)
+        self.assertIn('matched base=100.00', text)
+        self.assertIn('new=100.00 ns/op ops=150 slow=0/15', text)
 
     def test_must_not_expand_existing_frequency_limits(self):
         bench.ready(self.info)
