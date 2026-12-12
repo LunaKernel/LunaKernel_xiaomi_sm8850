@@ -85,7 +85,7 @@ verify_autofdo_compile_commands() {
         "${SM8850_TUNE_CPU}" "${SM8850_RUST_FEATURES}" \
         "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" "${CI_TOOLCHAIN_DIR}" \
         "${KERNEL_EXTTSP_LLVM_FLAGS}" "${RUST_CORE_THREADS}" \
-        "${KERNEL_AUTOFDO_LLVM_FLAGS}" "${SM8850_HOT_C_OBJECTS}" "$@"
+        "${KERNEL_AUTOFDO_LLVM_FLAGS}" "$@"
     if [ "${1:-}" = --preflight ]; then
         log_success "本次预编译的 C、Rust core、helper 与 bitcode 实际参数检查通过"
     else
@@ -1702,10 +1702,6 @@ MAKE_ARGS=(
     CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
     RUSTC=rustc HOSTRUSTC=rustc HOSTRUSTFLAGS="-Clinker=/usr/bin/x86_64-linux-gnu-gcc"
     BINDGEN=bindgen HOSTLD=/usr/bin/ld
-    # 展开留给 Kbuild 的实际编译规则，避免 KCFLAGS 同时影响 Rust bitcode 后端。
-    LUNA_HOT_OBJECTS="${SM8850_HOT_C_OBJECTS:?缺少 SM8850 热点对象 pin}"
-    LUNA_HOT_FLAGS="${SM8850_HOT_C_FLAGS:?缺少 SM8850 热点 C 参数 pin}"
-    'CFLAGS_KERNEL=$(if $(filter $(LUNA_HOT_OBJECTS),$@),$(LUNA_HOT_FLAGS))'
     KCFLAGS="-march=${SM8850_C_ARCH:?缺少 SM8850 C ISA pin} -mtune=${SM8850_TUNE_CPU:?缺少 SM8850 调度模型 pin}${KERNEL_LLVM_CFLAGS}"
     KRUSTFLAGS="-Ctarget-cpu=generic -Ztune-cpu=${SM8850_TUNE_CPU} -Ctarget-feature=${SM8850_RUST_FEATURES:?缺少 SM8850 Rust ISA pin}${KERNEL_LLVM_RUSTFLAGS}"
     RUSTFLAGS_core.o="-Zthreads=${RUST_CORE_THREADS}"
@@ -1729,14 +1725,7 @@ AUDIT_DRIFT_COUNT=0
 } > "${AUDIT_REPORT}"
 
 verify_autofdo_profile
-BINDER_REMAP="${HOST_WORKSPACE_DIR}/patches/rust-binder-autofdo.map"
-[ -f "${BINDER_REMAP}" ] && [ ! -L "${BINDER_REMAP}" ] && \
-    [ "$(sha256_file "${BINDER_REMAP}")" = "${RUST_BINDER_REMAP_SHA256:?缺少 Binder 符号映射 pin}" ] || \
-    die "Binder AutoFDO 符号映射校验失败"
-# 每次构建单独记录命中，避免复用旧输出目录中的优化记录。
-mkdir "${AUDIT_DIR}/binder-remarks"
-MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}"
-    RUSTFLAGS_rust_binder_main.o="-Cllvm-args=-sample-profile-remapping-file=${BINDER_REMAP} -Cremark=sample-profile-impl -Zremark-dir=${AUDIT_DIR}/binder-remarks")
+MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}")
 
 log_step "生成 Android 16 GKI ${COMMON_VERSION} 配置"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" gki_defconfig

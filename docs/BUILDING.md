@@ -35,8 +35,6 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 - 调整架构和工具链时，在 `.env` 查 `SM8850_C_ARCH`、`SM8850_RUST_FEATURES` 和工具链 pin；用本次 C/Rust 编译命令及 LLVM 属性核对实际生效值。普通 Rust 与早期启动 C 的对齐要求不同。
 - AutoFDO 使用固定 common 自带的 profile；`KERNEL_AUTOFDO_LLVM_FLAGS`、`KERNEL_EXTTSP_LLVM_FLAGS` 控制权重推断及有 profile 函数的布局，`RUST_CORE_THREADS` 只控制 Rust core 前端。KernelSU preinit 是独立静态用户态程序，不继承内核优化参数。
-- `SM8850_HOT_C_OBJECTS` 按完整目标路径选择调度、futex、内存、VFS、epoll 和 Unix 套接字的内置 C 对象。`SM8850_HOT_C_FLAGS` 启用固定 Clang 的 MLGO 寄存器驱逐模型和 16 字节循环对齐（最多填充 8 字节），不更改函数对齐或优化等级。预检和完整审计核对实际命令，不传入 Rust、最终 bitcode 编译、早期启动或 LZO。
-- 仅 `rust_binder_main.o` 的 rustc 通过 [符号对照表](../patches/rust-binder-autofdo.map) 匹配原始样本。`name` 后的十进制长度与完整 Rust v0 名字构成一个 LLVM 名称，不改 crate 身份，不二次加载 profile。更新 common、profile 或 rustc 时，逐项复核采样源码（`kernel/common` 的 `f82d63769e69a466e16c4895f07a627665651cea`）与目标函数体、有效行偏移及实际符号；不同体、越界或只靠模糊同名的函数不映射。审计包 `binder-autofdo.current.tsv` 列出实际 `AppliedSamples` 记录数和 bitcode 入口权重，前者不是运行次数。
 - 增量输出在 `work/cache/kernel/`，ccache 在 `work/cache/ccache/`。源码、工具链等依赖按组件校验和保存。后续打包工具下载失败，不影响已验组件在重跑中复用；未完成校验的组件不保存。精确命中仅跳过再次保存所需的扫描，不跳过输入校验：例如工具链仍须核对原始来源凭据及安装树。ccache 在 init 成功后、进入编译前才恢复。排查慢构建时对照各阶段耗时与 ccache 统计，不只看是否恢复缓存。
 - Image 内嵌配置与版本检查、目标 OTA 符号/CRC/提供者与同名冲突检查均为硬门禁。STG 只作参考：提取最多 300 秒，CI 另为强制终止留 5 秒、为归档和打包留 180 秒。不足以启动或提取超时记 `WARN`，不据残缺输出判断差异。
 
