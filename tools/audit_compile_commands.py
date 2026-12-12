@@ -68,9 +68,9 @@ def check_binder_stage(enabled, relative, kind, wrappers, args, llvm, audit_dir)
     remarks = [a for a in args if a.startswith(('-Cremark=', '-Zremark-dir='))]
     if not enabled:
         if remaps or (relative == BINDER_CMD and remarks):
-            return 'unexpected Binder experiment in baseline'
+            return 'unexpected Binder remap or remarks while disabled'
         return
-    # This is a single-variable experiment, not the old combined C/Rust build.
+    # New tuning flags need an audited object/stage scope before entering the build.
     advisors = ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')
     if (any(key in advisors or 'align' in key for key in options)
             or any(a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4' for a in args)):

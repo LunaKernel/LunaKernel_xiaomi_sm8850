@@ -103,7 +103,7 @@ class CompilerAuditTests(unittest.TestCase):
         self.assertNotEqual(self.configure('1').returncode, 0)  # cannot reuse remarks
         self.save(audit.BINDER_CMD, producer + '; ' + consumer)
         self.run_audit('--preflight', '--binder-remap')
-        with self.assertRaisesRegex(SystemExit, 'unexpected Binder experiment'):
+        with self.assertRaisesRegex(SystemExit, 'unexpected Binder remap or remarks while disabled'):
             self.run_audit()
         self.save(audit.BINDER_CMD, self.rust + ' src.rs; ' + consumer)
         self.run_audit()
