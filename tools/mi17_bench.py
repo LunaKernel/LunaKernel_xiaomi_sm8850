@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Record one SM8850 benchmark or compare two saved, unmodified runs."""
+"""Record three independent SM8850 runs or compare two groups of saved runs."""
 import argparse
 import csv
 import datetime
@@ -86,7 +86,13 @@ def snapshot(adb):
     return info
 
 
-def record(args):
+def environment(info):
+    keys = ('device', 'soc', 'ota', 'page', 'state', 'thermal', BATTERY + 'status')
+    return {k: v for k, v in info.items() if k in keys or k.endswith(
+        ('/scaling_max_freq', '/scaling_governor', '/enabled', '/defrag'))}
+
+
+def record(args, first=None):
     def adb(*cmd, timeout=15):
         return subprocess.run([args.adb, '-s', args.serial, *cmd], check=True, timeout=timeout,
                               stdout=subprocess.PIPE, text=True, encoding='utf-8').stdout.strip()
@@ -95,6 +101,11 @@ def record(args):
     start = datetime.datetime.now(datetime.timezone.utc)
     before = snapshot(adb)
     print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
+    if float(before['uptime']) < 300:
+        raise ValueError('defer benchmark until at least five minutes after boot')
+    if first and (sha != first['binary_sha256'] or before['release'] != first['before']['release']
+                  or environment(before) != environment(first['before'])):
+        raise ValueError('series interrupted: binary, kernel or environment changed')
     if int(before['thermal']) >= 2 or int(before[BATTERY+'temp']) >= 380:
         raise ValueError('device too warm; defer benchmark')
     if int(before[BATTERY+'capacity']) < 15:
@@ -125,55 +136,81 @@ def record(args):
     return data
 
 
-def matched(rows, new, key):
-    # Only use sustained common clock bins. Endpoint samples cannot rule out
-    # transitions within a batch; never extrapolate from unmatched frequencies.
-    cpu, test = key.split(':')
-    def bins(samples):
+def matched(runs, cpu, test):
+    # 每轮至少 5 批匹配，且各轮等权。大页成功、回退和混合批次不能互相替代。
+    bins = []
+    for samples in runs:
         groups = {}
         for r in range(1, 12):
-            row = samples[int(cpu), test, r]
+            row = samples[cpu, test, r]
             khz = row['khz_before']
             if khz > 0 and khz == row['khz_after']:
-                groups.setdefault(khz, []).append(row['wall_ns'] / row['n'])
-        return groups
-    left, right = bins(rows), bins(new)
-    n, khz = max(((min(len(left[k]), len(right[k])), k) for k in left.keys() & right.keys()),
-                 default=(0, 0))
-    if n < 5:
-        return 'insufficient'
-    first, second = left[khz], right[khz]
-    diff = 100 * (1 - statistics.median(second) / statistics.median(first))
-    return f'{diff:+.2f}% @{khz}kHz n={len(first)}/{len(second)}'
+                faults = row['minflt'] / row['n'] if test.startswith('fault_') else None
+                groups.setdefault((khz, faults), []).append(row['wall_ns'] / row['n'])
+        bins.append(groups)
+    keys = set.intersection(*(set(g) for g in bins))
+    if not keys:
+        return None
+    key = max(keys, key=lambda k: (min(len(g[k]) for g in bins), k))
+    counts = [len(g[key]) for g in bins]
+    if min(counts) < 5:
+        return None
+    return key, counts, [statistics.median(g[key]) for g in bins]
 
 
-def display(a, b=None):
-    metrics = summary(a['csv'])
-    if b:
-        if a['binary_sha256'] != b['binary_sha256'] or a['before']['ota'] != b['before']['ota']:
-            raise ValueError('benchmark binary or OTA mismatch')
-        other = summary(b['csv'])
-        base_rows, new_rows = parse(a['csv']), parse(b['csv'])
-    runs = [a] if not b else [a, b]
+def compare(base, new):
+    runs = base + new
+    if min(len(base), len(new)) < 3:
+        raise ValueError('need at least three independent runs per kernel')
+    if len({x['start_utc'] for x in runs}) != len(runs):
+        raise ValueError('duplicate run')
+    if len({x['binary_sha256'] for x in runs}) != 1:
+        raise ValueError('benchmark binary mismatch')
+    for group in (base, new):
+        if len({x[t]['release'] for x in group for t in ('before', 'after')}) != 1:
+            raise ValueError('mixed kernel releases within group')
     for x in runs:
-        print(x['start_utc'], x['before']['release'], '->', x['after']['state'], x['after'][BATTERY+'temp'])
-    for key in ('state', 'thermal', BATTERY+'status', *(k for k in a['before'] if k.endswith('/scaling_max_freq'))):
-        if len({x[when][key] for x in runs for when in ('before', 'after')}) > 1:
-            print('CAUTION: changed', key)
-    print('cpu:test                     ns/op    MAD%    p90 batch   cycles/op  faults/op',
-          '  new ns/op  delta+%   new MAD%  cycles+%  same-clock delta+%' if b else '')
-    for k, v in metrics.items():
-        line = (f"{k:25} {v['ns']:9.2f} {v['mad_pct']:7.2f} {v['p90_ns']:12.2f} "
-                f"{v['cycles'] if v['cycles'] else '-':>11} {v['minflt']:10.2f}")
-        if b:
-            w = other[k]
-            line += f" {w['ns']:11.2f} {100*(1-w['ns']/v['ns']):9.2f} {w['mad_pct']:10.2f}"
-            if v['cycles'] and w['cycles']:
-                line += f" {100*(1-w['cycles']/v['cycles']):10.2f}"
-            else:
-                line += '          -'
-            line += '  ' + matched(base_rows, new_rows, k)
-        print(line)
+        display_identity(x)
+        if float(x['before']['uptime']) < 300:
+            raise ValueError('exclude early boot runs from steady-state comparison')
+        for t in ('before', 'after'):
+            if environment(x[t]) != environment(base[0]['before']):
+                raise ValueError('device, OTA or runtime environment mismatch')
+    rows = [parse(x['csv']) for x in runs]
+    print('cpu:test                    base ns/op   new ns/op   delta+%  matched batches; run medians (ns/op)')
+    for cpu in (4, 7):
+        for test in TESTS:
+            name = f'{cpu}:{test}'
+            match = matched(rows, cpu, test)
+            if not match:
+                print(f'{name:25} insufficient matching batches')
+                continue
+            (khz, faults), counts, medians = match
+            a = statistics.median(medians[:len(base)])
+            b = statistics.median(medians[len(base):])
+            path = '' if faults is None else f' faults/op={faults:g}'
+            print(f'{name:25} {a:11.2f} {b:11.2f} {100*(1-b/a):+8.2f}% '
+                  f'@{khz}kHz{path} n={counts};', [round(x, 2) for x in medians])
+
+
+def display_identity(x):
+    print(x['start_utc'], x['before']['release'], 'uptime', x['before']['uptime'],
+          '->', x['after']['state'], x['after'][BATTERY+'temp'])
+
+
+def record_series(args):
+    first = None
+    for i in range(3):
+        print(f'Run {i+1}/3', flush=True)
+        data = record(args, first)
+        first = first or data
+        display_identity(data)
+        if environment(data['after']) != environment(first['before']):
+            raise ValueError('runtime environment changed; retained partial evidence')
+        print('cpu:test                     ns/op    MAD%    p90 batch   cycles/op  faults/op')
+        for k, v in data['summary'].items():
+            print(f"{k:25} {v['ns']:9.2f} {v['mad_pct']:7.2f} {v['p90_ns']:12.2f} "
+                  f"{v['cycles'] if v['cycles'] else '-':>11} {v['minflt']:10.2f}")
 
 
 if __name__ == '__main__':
@@ -181,9 +218,15 @@ if __name__ == '__main__':
     parser.add_argument('--adb', default='adb')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--serial', help='upload, run as shell, then remove the verified benchmark only')
-    group.add_argument('--compare', type=pathlib.Path, nargs=2, metavar=('BASE', 'NEW'))
+    group.add_argument('--compare', type=pathlib.Path, nargs='+', metavar='BASE')
+    parser.add_argument('--new', type=pathlib.Path, nargs='+', metavar='NEW')
     args = parser.parse_args()
     if args.serial:
-        display(record(args))
+        if args.new:
+            parser.error('--new requires --compare')
+        record_series(args)
+    elif not args.new or min(len(args.compare), len(args.new)) < 3:
+        parser.error('use --compare BASE1 BASE2 BASE3 --new NEW1 NEW2 NEW3')
     else:
-        display(*(json.loads(p.read_text(encoding='utf-8')) for p in args.compare))
+        compare(*([json.loads(p.read_text(encoding='utf-8')) for p in group_paths]
+                  for group_paths in (args.compare, args.new)))

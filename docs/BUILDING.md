@@ -42,17 +42,17 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 ## 小米 17 运行时对照
 
-在仓库根目录用 Zig 0.14.1 交叉编译一次，后续复用**同一二进制**。运行前确认 ADB 指向获准测试的 `pudding`、已允许 `su` 只读采集环境、手机静置且屏幕与供电状态一致。每版执行一次 `--serial`。它临时上传到 `/data/local/tmp/luna-mi17-bench-v1`，普通 shell 限时执行，核对摘要后删除；不锁频、清缓存或改变系统策略。原始批次、二进制摘要和前后环境写到 `evidence/device/`，不提交。
+在仓库根目录用 Zig 0.14.1 交叉编译一次，后续复用**同一二进制**。运行前确认 ADB 指向获准测试的 `pudding`、已允许 `su` 只读采集环境、手机静置且屏幕与供电状态一致。启动至少 5 分钟且负载稳定后，每版执行一次 `--serial`，自动独立运行三次，不将一次内的批次当作三次测试。中断保留原始记录，不择优补样。它临时上传到 `/data/local/tmp/luna-mi17-bench-v1`，普通 shell 限时执行，核对摘要后删除；不锁频、清缓存或改变系统策略。原始批次、二进制摘要和前后环境写到 `evidence/device/`，不提交。
 
 ```bash
 mkdir -p work/tools
 zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
   tools/mi17_bench.c -o work/tools/luna-mi17-bench-v1
 python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL"
-python3 tools/mi17_bench.py --compare "$BASE_JSON" "$NEW_JSON"
+python3 tools/mi17_bench.py --compare "$BASE1" "$BASE2" "$BASE3" --new "$NEW1" "$NEW2" "$NEW3"
 ```
 
-CPU 4/7 交替运行，预热后取 11 批的单次均值中位数、MAD 和批均值 P90，不是单请求尾延迟。正百分比为耗时下降；优先看起止频率相同且双方均至少 5 批的交集，频率端点不能排除批内变频。PMU 不可用显示 `-`。先看纯用户态对照和温控、频率上限，再看 Binder（服务管理器同步 PING 和版本 ioctl 分开）、同簇跨核唤醒、VFS 缓存读、匿名缺页、Unix 套接字及 epoll。差值落在自然离散范围或缺少同频样本时不下性能结论。该基准不代表冷启动、闪存吞吐或实机功能验收。
+CPU 4/7 交替运行，预热后取 11 批的单次均值中位数、MAD 和批均值 P90，不是单请求尾延迟。对照要求每版至少三份独立记录，取所有运行都满足起止同频且各至少 5 批的交集；匿名缺页另按每次操作的实际缺页数分组，避免把大页命中率变化算作优化。各次先取批次中位数，组内再取中位数，正百分比为耗时下降。对照保留每次结果，频率端点不能排除批内变频，也不能反映 Binder 服务端频率。PMU 不可用显示 `-`。先看纯用户态对照和温控、频率上限，再看 Binder（服务管理器同步 PING 和版本 ioctl 分开）、同簇跨核唤醒、VFS 缓存读、匿名缺页、Unix 套接字及 epoll。差值落在自然离散范围或缺少同频样本时不下性能结论。该基准不代表冷启动、闪存吞吐或实机功能验收。
 
 ## 交付与身份
 
