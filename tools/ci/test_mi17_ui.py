@@ -23,7 +23,7 @@ NEW = TABLE + ''.join(f'0,{i + 1},0,{i + 1 + i * 1000000},\n' for i in range(1, 
 
 class UiTests(unittest.TestCase):
     def test_record_three_independent_runs(self):
-        adb = mock.Mock(side_effect=[LAUNCH + 'COLD', '', LAUNCH + 'HOT', TABLE, NEW] * 3)
+        adb = mock.Mock(side_effect=[LAUNCH + 'COLD', '42', '0\n' + LAUNCH + 'HOT', '42\n'+TABLE, NEW] * 3)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             data = ui.record_ui(adb, lambda _: INFO, pathlib.Path(tmp), 3)
             text = next(pathlib.Path(tmp, 'evidence/device').glob('mi17-ui-*.json')).read_text()
@@ -41,6 +41,16 @@ class UiTests(unittest.TestCase):
         self.assertEqual([c.args for c in adb.call_args_list],
                          [('shell', cmd) for cmd in (ui.COLD, ui.HOME, ui.HOT, ui.BASE, ui.SCROLL)] * 3)
 
+    def test_unmeasured_resume_is_not_hot(self):
+        raw = '0\n' + LAUNCH.replace('203', '0') + 'UNKNOWN (0)'
+        sample, anchor = ui.resume('42', raw, '42\n'+TABLE)
+        self.assertEqual(sample['state'], 'UNKNOWN (0)')
+        self.assertEqual(sample['to_frame_ms'], .0002)
+        self.assertEqual(ui.increment(anchor, ui.frames(NEW.replace('\n0,', '\n48,')))['count'], 20)
+        for pid, text in [('43', raw), ('42', '1'+raw)]:
+            with self.assertRaises(ValueError):
+                ui.resume(pid, text, '42\n'+TABLE)
+
     def test_reject_unsafe_or_incomplete_samples(self):
         adb = mock.Mock()
         with self.assertRaises(ValueError):
@@ -50,12 +60,12 @@ class UiTests(unittest.TestCase):
                 ui.record_ui(adb, lambda _: INFO | bad, None)
         adb.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            adb.side_effect = [LAUNCH + 'COLD', '', LAUNCH + 'WARM']
+            adb.side_effect = [LAUNCH + 'COLD', '42', '0\n' + LAUNCH + 'WARM', '42\n'+TABLE]
             with self.assertRaises(ValueError):
                 ui.record_ui(adb, lambda _: INFO, pathlib.Path(tmp))
             saved = next(pathlib.Path(tmp, 'evidence/device').glob('*.json'))
             self.assertFalse(json.loads(saved.read_text())['complete'])
-            self.assertEqual(adb.call_count, 3)
+            self.assertEqual(adb.call_count, 4)
         for anchor, table in [(1, TABLE), (99, NEW), (1, NEW + NEW), (1, NEW.replace('\n0,', '\n1,'))]:
             with self.assertRaises(ValueError):
                 ui.increment(anchor, ui.frames(table))

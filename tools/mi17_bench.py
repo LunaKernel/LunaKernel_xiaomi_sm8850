@@ -296,6 +296,24 @@ def matched(runs, cpu, test, dynamic=False, by_fault=True, metric='wall_ns'):
     return key, counts, [statistics.median(g[key]) for g in bins]
 
 
+def show_fault_paths(rows, cpu, test, mode, split):
+    # 仅解释为何不能整组配对。不按耗时删除运行或把不同路径合并成一个百分比。
+    paths = {}
+    for i, samples in enumerate(rows):
+        for r in range(1, 12):
+            x = samples[cpu, test, r]
+            if not usable(x, test) or (mode != 'dynamic' and x['khz_before'] != x['khz_after']):
+                continue
+            key = (0 if mode == 'dynamic' else x['khz_before'], x['minflt'] / x['n'])
+            paths.setdefault(key, [[] for _ in rows])[i].append(x['wall_ns'] / x['n'])
+    for (khz, faults), batches in sorted(paths.items()):
+        if max(map(len, batches)) < 5:
+            continue
+        medians = [round(statistics.median(v), 2) if len(v) >= 5 else None for v in batches]
+        clock = f'@{khz}kHz' if khz else 'WALT'
+        print(f'  {clock} faults/op={faults:g}, diagnostic ns/op only; base={medians[:split]} new={medians[split:]}')
+
+
 def compare(base, new=None, thp_experiment=False):
     groups = (base,) if new is None else (base, new)
     runs = base + (new or [])
@@ -351,6 +369,8 @@ def compare(base, new=None, thp_experiment=False):
                 match = matched(rows, cpu, test, mode == 'dynamic', not thp_experiment, metric)
                 if not match:
                     print(f'{name:30} insufficient matching batches')
+                    if test.startswith(('fault_', 'touch_')):
+                        show_fault_paths(rows, cpu, test, mode, len(base))
                     break
                 (khz, faults), counts, medians = match
                 a = statistics.median(medians[:len(base)])

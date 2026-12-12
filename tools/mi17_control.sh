@@ -70,7 +70,10 @@ sample() {
         d=$base/policy$policy
         echo "@$1.$policy.transitions=$(cat "$d/stats/total_trans")"
         echo "@$1.$policy.residency=$(awk '{printf "%s:%s ", $1, $2}' "$d/stats/time_in_state")"
-        echo "@$1.$policy.actual=$(cat "$d/cpuinfo_cur_freq")"
+        # 空闲簇的 SCMI 读数可能保留此前低频；查询自身在目标核运行，不改现有任务。
+        mask=10
+        if [ "$policy" = 6 ]; then mask=80; fi
+        echo "@$1.$policy.actual=$(taskset "$mask" cat "$d/cpuinfo_cur_freq")"
     done
 }
 sample start

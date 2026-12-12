@@ -51,6 +51,10 @@ class SeriesTests(unittest.TestCase):
         self.assertIsNone(bench.matched(runs + [series(11, 1024)], 7, test))
         self.assertIsNotNone(bench.matched(runs + [series(11, 1024)], 7, test, by_fault=False))
         self.assertEqual(bench.matched([series(2)], 7, test, dynamic=True)[1], [11])
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            bench.show_fault_paths(runs + [series(11, 1024)], 7, test, 'fixed', 3)
+        self.assertIn('faults/op=2, diagnostic ns/op only; base=[6.0, 4.0, 3.0] new=[None]', buf.getvalue())
+        self.assertIn('faults/op=1024', buf.getvalue())
 
 
 class ControlledTests(unittest.TestCase):
@@ -128,6 +132,7 @@ lo0=800000 hi0=3200000 lo6=800000 hi6=3200000
 id() { echo 0; }
 getprop() { case "$1" in ro.product.device) echo pudding;; ro.soc.model) echo SM8850;; *) echo OS4.0.8.0.XPCCNXM;; esac; }
 renice() { test "$*" = '-n -10 -p 12345'; }
+taskset() { case "$*" in '10 cat ./policy0/cpuinfo_cur_freq'|'80 cat ./policy6/cpuinfo_cur_freq') cat "$3";; esac; }
 readlink() { [ ! -e done ] && echo "$exe"; }
 signal_mock() { [ "$1" = -CONT ] && echo yes > started; }
 sleep() {

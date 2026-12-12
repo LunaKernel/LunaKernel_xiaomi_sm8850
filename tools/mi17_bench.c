@@ -49,7 +49,8 @@ static void pin(int cpu)
     CHECK(!sched_setaffinity(0, sizeof(mask), &mask));
     CHECK(!sched_getaffinity(0, sizeof(mask), &mask));
     CHECK(CPU_COUNT(&mask) == 1 && CPU_ISSET(cpu, &mask) && sched_getcpu() == cpu);
-    CHECK(sched_getscheduler(0) == SCHED_OTHER);
+    // Zig 0.14.1 的 musl sched_getscheduler 包装恒返回 ENOSYS，直接读取内核策略。
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
 }
 
 static int freq(int cpu)
@@ -335,7 +336,8 @@ int main(int argc, char **argv)
     int fixed = !strcmp(argv[1], "fixed");
     alarm(40);
     priority = fixed ? -10 : 0;
-    CHECK(!getpriority(PRIO_PROCESS, 0) && sched_getscheduler(0) == SCHED_OTHER);
+    CHECK(!getpriority(PRIO_PROCESS, 0));
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
     if (fixed) CHECK(!raise(SIGSTOP));  // 等待设备端控制器完成限频和 renice
     CHECK(getpriority(PRIO_PROCESS, 0) == priority);
     file = open(path, O_RDONLY | O_CLOEXEC);
