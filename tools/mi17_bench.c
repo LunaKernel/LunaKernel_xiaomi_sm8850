@@ -340,6 +340,12 @@ int main(int argc, char **argv)
     CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
     if (fixed) CHECK(!raise(SIGSTOP));  // 等待设备端控制器完成限频和 renice
     CHECK(getpriority(PRIO_PROCESS, 0) == priority);
+#ifdef MI17_PEER
+    int peer_diagnostics(void);
+    CHECK(fixed);
+    return peer_diagnostics();  // 在 Binder、文件和 PMU 初始化前分流
+#endif
+#line 343  // 保持 v2/diag 的 CHECK 行号
     file = open(path, O_RDONLY | O_CLOEXEC);
     binder = open("/dev/binder", O_RDWR | O_CLOEXEC);
     CHECK(file >= 0 && binder >= 0);
@@ -390,6 +396,10 @@ int main(int argc, char **argv)
     return 0;
 }
 
-#ifdef MI17_DIAGNOSTICS
+#if defined(MI17_PEER) && defined(MI17_DIAGNOSTICS)
+#error "build peer and diag separately"
+#elif defined(MI17_PEER)
+#include "mi17_peer.h"
+#elif defined(MI17_DIAGNOSTICS)
 #include "mi17_diag.h"
 #endif

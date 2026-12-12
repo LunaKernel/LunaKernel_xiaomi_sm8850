@@ -37,12 +37,18 @@ LOADS = ('idle', 'cpu', 'stream', 'write', 'sync', 'wait')
 PROBES = dict(stat=512, touch_cow_64k=48, mprotect_64k=384, chase_4m=4096, binder_plain=128, binder_object=128)
 DIAG = {f'{probe}_{load}': n for probe, n in PROBES.items() for load in LOADS}
 DIAG.update({f'stat_{load}_{delay}ms': PROBES['stat'] for delay in (5, 20, 100) for load in ('write', 'sync')})
-SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG)}
-CLAMPED = ('fixed', 'diag')
+PEER = ('futex_roundtrip', 'futex_cross')
+PEER_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt involuntary majflt voluntary '
+                'nice p95_ns p99_ns supported peer_cpu peer_ns peer_khz_before peer_khz_after').split()
+COST = ('wall_ns', 'thread_ns')
+PEER_COST = COST + ('peer_ns', 'total_cpu_ns')
+SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER}
+CLAMPED = ('fixed', 'diag', 'peer')
 SWAP = ('pageout_256k', 'refault_256k')
 TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
     t for t in DIAG if t.startswith('binder_'))
 DIAG_BINARY = BINARY.with_name('luna-mi17-diag-v1')
+PEER_BINARY = BINARY.with_name('luna-mi17-peer-v1')
 # No serial, app names, process lists or full command line in the evidence.
 PROBE = '''
 set -e
@@ -106,10 +112,28 @@ def validate_diag(key, row, expected):
         raise ValueError('object notifications outside object probe')
 
 
+def validate_peer(key, row, index):
+    r, slot = divmod(index, 4)
+    cpu = 7 if (r + slot // 2) % 2 else 4
+    peer = 11 - cpu if slot % 2 else (5 if cpu == 4 else 6)
+    if (key != (cpu, PEER[slot % 2], r) or row['n'] != 384 or row['peer_cpu'] != peer
+            or row['peer_ns'] <= 0 or row['p99_ns'] > row['wall_ns']):
+        raise ValueError(f'peer protocol mismatch: {key}')
+    if not (row['peer_khz_before'] == row['peer_khz_after'] == CLOCKS[0 if peer < 6 else 6]):
+        raise ValueError(f'peer frequency drift: {key}')
+    # 必须同批相加后再计算分位数和慢批，不能相加两端的中位数。
+    row['total_cpu_ns'] = row['thread_ns'] + row['peer_ns']
+
+
 def parse(raw, mode='legacy'):
     samples = {}
     order = diag_order()
-    for row in csv.DictReader(io.StringIO(raw)):
+    reader = csv.DictReader(io.StringIO(raw))
+    if (mode == 'peer') != (reader.fieldnames == PEER_COLUMNS):
+        raise ValueError('peer columns do not match mode')
+    for row in reader:
+        if mode == 'peer' and (None in row or None in row.values()):
+            raise ValueError('malformed peer sample')
         key = (int(row['cpu']), row['test'], int(row['round']))
         if key in samples:
             raise ValueError(f'duplicate sample: {key}')
@@ -131,6 +155,8 @@ def parse(raw, mode='legacy'):
                 raise ValueError('missing request latency')
             if mode == 'diag':
                 validate_diag(key, values, next(order, None))
+            elif mode == 'peer':
+                validate_peer(key, values, len(samples))
         samples[key] = values
     if set(samples) != {(c, t, r) for c in (4, 7) for t in SUITES[mode] for r in range(12)}:
         raise ValueError('incomplete or unknown benchmark run')
@@ -160,15 +186,20 @@ def summary(raw, mode='legacy'):
             result[f'{cpu}:{test}'] = dict(ns=m, valid=len(batches), p90_ns=sorted(wall)[(9 * len(wall)-1)//10],
                 mad_pct=100 * statistics.median(abs(x - m) for x in wall) / m,
                 thread_ns=statistics.median(series('thread_ns')),
-                cycles=None if mode == 'diag' else statistics.median(series('cycles')) or None,
+                cycles=None if mode in ('diag', 'peer') else statistics.median(series('cycles')) or None,
                 minflt=statistics.median(series('minflt')))
             if mode != 'legacy':
                 values = result[f'{cpu}:{test}']
+                if mode == 'peer':
+                    values.update(peer_ns=statistics.median(series('peer_ns')),
+                                  total_cpu_ns=statistics.median(series('total_cpu_ns')),
+                                  peer_cpu=batches[0]['peer_cpu'], khz=batches[0]['khz_before'],
+                                  peer_khz=batches[0]['peer_khz_before'])
                 if mode == 'diag':
                     values.update(load_ns=statistics.median(b['load_ns'] for b in batches),
                                   gap_ns=statistics.median(b['gap_ns'] for b in batches),
                                   ref_acks=sum(b['ref_acks'] for b in batches))
-                values.update(instructions=None if mode == 'diag' else statistics.median(series('instructions')) or None,
+                values.update(instructions=None if mode in ('diag', 'peer') else statistics.median(series('instructions')) or None,
                               majflt=statistics.median(series('majflt')),
                               preempted=sum(b['involuntary'] > 0 for b in batches))
                 if test in TAIL:
@@ -254,8 +285,8 @@ def validate_control(meta):
 
 
 def binary(mode):
-    # 两种定频程序共用控制器已限定的临时路径，互斥上传，不改原 v2 产物。
-    return DIAG_BINARY if mode == 'diag' else BINARY
+    # 各模式使用互斥临时产物；peer 不改原 v2/diag 二进制。
+    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY}.get(mode, BINARY)
 
 
 def execute(adb, mode, before, sha):
@@ -356,7 +387,7 @@ def matched(runs, cpu, test, dynamic=False, by_fault=True, metric='wall_ns'):
 
 def cumulative(batches, metric):
     # 慢批阈值只用于解释均值，不丢弃慢批，也不把各批分位数合成全局分位数。
-    if metric not in ('wall_ns', 'thread_ns'):
+    if metric not in PEER_COST:
         raise ValueError('cumulative cost requires a total time counter')
     if not batches or min(map(len, batches)) < 5:
         return None
@@ -379,14 +410,14 @@ def report_clocks(name, batches, split):
             print(f'{name:30} {group} kHz at start={dict(sorted(before.items()))} changed={changed}/{len(rows)}')
 
 
-def report_cost(name, scope, batches, split, allow_delta):
+def report_cost(name, scope, batches, split, allow_delta, metrics=COST):
     def describe(cost):
         if cost is None:
             return 'insufficient'
         return (f"{cost['ns']:.2f} ns/op ops={cost['ops']} slow={cost['slow']}/{cost['batches']} "
                 f"extra={cost['extra_ns']:.2f} runs={[round(v, 2) for v in cost['runs']]}")
 
-    for metric in ('wall_ns', 'thread_ns'):
+    for metric in metrics:
         a = cumulative(batches[:split], metric)
         line = f'{name:30} {metric:10} {scope} base={describe(a)}'
         if split < len(batches):
@@ -444,6 +475,8 @@ def compare(base, new=None, thp_experiment=False):
     if len({x['binary_sha256'] for x in runs}) != 1:
         raise ValueError('benchmark binary mismatch')
     mode = base[0].get('mode', 'legacy')
+    if mode == 'peer' and (thp_experiment or not base[0].get('controller_sha256')):
+        raise ValueError('peer requires a fixed controller and unchanged policy')
     if any(x.get('mode', 'legacy') != mode or x.get('controller_sha256') != base[0].get('controller_sha256')
            for x in runs):
         raise ValueError('mixed protocols')
@@ -478,6 +511,10 @@ def compare(base, new=None, thp_experiment=False):
     rows = [parse(x['csv'], mode) for x in runs]
     if mode == 'diag':
         report_diag(rows, len(base))
+    elif mode == 'peer':
+        print('per futex round trip: total_cpu_ns = thread_ns (caller) + peer_ns; '
+              'wall and per-batch p95/p99 are separate; both endpoint clocks verified')
+    costs = PEER_COST if mode == 'peer' else COST
     print(mode, 'ns/op; MAD% across independent runs; positive delta = lower latency')
     if mode != 'legacy':
         print('all-valid/matched: total ns / ops; slow > 1.25x group batch median; '
@@ -495,7 +532,7 @@ def compare(base, new=None, thp_experiment=False):
                 if mode == 'dynamic':
                     report_clocks(name, included, len(base))
                 if len(paths) > 1 or key is None:
-                    report_cost(name, 'all-valid (descriptive)', included, len(base), False)
+                    report_cost(name, 'all-valid (descriptive)', included, len(base), False, costs)
             if test.startswith(('fault_', 'touch_')) and (len(paths) > 1 or key is None or thp_experiment):
                 show_fault_paths(rows, cpu, test, mode, len(base))
             if key is None:
@@ -504,9 +541,13 @@ def compare(base, new=None, thp_experiment=False):
             khz, faults = key
             batches = paths[key]
             counts = list(map(len, batches))
-            metrics = ['wall_ns', 'thread_ns']
+            metrics = costs
             if test in TAIL and mode != 'legacy':
-                metrics += ['p95_ns', 'p99_ns']
+                metrics += ('p95_ns', 'p99_ns')
+            clock = f'@{khz}kHz' if khz else 'WALT (all clocks)'
+            if mode == 'peer':
+                peer = batches[0][0]
+                clock += f" peer=CPU{peer['peer_cpu']}@{peer['peer_khz_before']}kHz"
             for metric in metrics:
                 medians = run_medians(batches, metric)
                 a = statistics.median(medians[:len(base)])
@@ -515,12 +556,11 @@ def compare(base, new=None, thp_experiment=False):
                     b = statistics.median(medians[len(base):])
                     delta = f' -> {b:11.2f} ({100*(1-b/a):+7.2f}%) MAD {mad(medians[len(base):]):.2f}%'
                 path = '' if faults is None else f' faults/op={faults:g}'
-                clock = f'@{khz}kHz' if khz else 'WALT (all clocks)'
                 print(f'{name:30} {metric:10} {a:11.2f} MAD {mad(medians[:len(base)]):5.2f}%{delta} '
                       f'{clock}{path} n={counts};', [round(x, 2) for x in medians])
             if mode != 'legacy':
                 scope = 'matched' if len(paths) > 1 else 'all-valid'
-                report_cost(name, scope, batches, len(base), True)
+                report_cost(name, scope, batches, len(base), True, costs)
 
 
 def mad(values):
@@ -556,8 +596,8 @@ def record_series(args):
 def load_runs(paths, mode):
     if not mode:
         return [json.loads(p.read_text(encoding='utf-8')) for p in paths]
-    if len(paths) != 1 or mode not in ('fixed', 'dynamic', 'diag'):
-        raise ValueError('archive replay requires one ZIP per group and fixed, dynamic or diag mode')
+    if len(paths) != 1 or mode not in ('fixed', 'dynamic', 'diag', 'peer'):
+        raise ValueError('archive replay requires one ZIP per group and fixed, dynamic, diag or peer mode')
     # 只读本模式的整组记录，不解压或运行归档内的代码。
     with zipfile.ZipFile(paths[0]) as archive:
         names = archive.namelist()
@@ -588,13 +628,13 @@ if __name__ == '__main__':
     parser.add_argument('--new', type=pathlib.Path, nargs='+', metavar='NEW')
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
-    parser.add_argument('--mode', choices=('fixed', 'dynamic', 'diag', 'ui'),
-                        help='record: fixed/diag clamp both clusters, ui controls Settings; offline: select ZIP cohort')
+    parser.add_argument('--mode', choices=('fixed', 'dynamic', 'diag', 'peer', 'ui'),
+                        help='record: fixed/diag/peer clamp both clusters, ui controls Settings; offline: select ZIP cohort')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
     args = parser.parse_args()
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
-            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|ui')
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|ui')
         if args.mode == 'ui':
             import mi17_ui
             def ui_snapshot(adb):

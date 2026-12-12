@@ -132,6 +132,63 @@ class ControlledTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.parse(raw, 'fixed')
 
+    def peer_csv(self, serial=0):
+        src = (bench.ROOT / 'tools/mi17_peer.h').read_text(encoding='utf-8')
+        lines = [re.search(r'puts\("(round,cpu,.*?)"\);', src)[1]]
+        for r in range(12):
+            # 两端各有 5 个慢批但不重合；两侧中位数之和 40 不等于同批总量中位数 120。
+            caller, peer = (100 if r < 6 else 20), (100 if 6 <= r <= 10 else 20)
+            if not r:
+                caller = peer = 5000
+            for cpu in ((7, 4) if r % 2 else (4, 7)):
+                khz = 2496000 if cpu == 4 else 2880000
+                for test, other in [('futex_roundtrip', 5 if cpu == 4 else 6), ('futex_cross', 11 - cpu)]:
+                    pk = 2496000 if other < 6 else 2880000
+                    lines.append(f'{r},{cpu},{test},384,{384*12000+serial},{384*caller},{khz},{khz},0,0,0,0,'
+                                 f'-10,16000,20000,1,{other},{384*peer},{pk},{pk}')
+        return '\n'.join(lines)
+
+    def test_peer_pairing_and_protocol(self):
+        self.assertEqual(len({bench.binary(m) for m in ('fixed', 'diag', 'peer')}), 3)
+        self.assertIn('peer', bench.CLAMPED)
+        raw = self.peer_csv()
+        stats = bench.summary(raw, 'peer')['4:futex_cross']
+        self.assertEqual((stats['thread_ns'], stats['peer_ns'], stats['total_cpu_ns']), (20, 20, 120))
+        self.assertEqual((stats['peer_cpu'], stats['khz'], stats['peer_khz']), (7, 2496000, 2880000))
+        self.assertEqual((stats['valid'], stats['p99_ns'], stats['cycles']), (11, 20000, None))
+        lines = raw.splitlines()
+        for bad in [self.csv('fixed'), raw.rsplit('\n', 1)[0], '\n'.join([lines[0], lines[2], lines[1], *lines[3:]]),
+                    raw.replace(',384,', ',383,', 1), raw.replace(',16000,', ',21000,', 1),
+                    raw.replace('peer_ns', 'old_ns'), raw.replace('peer_ns', 'peer_ns,peer_ns'), raw.rsplit(',', 1)[0],
+                    raw.replace(',20000,', ',5000000,', 1), raw.replace(',1,5,', ',1,4,', 1),
+                    raw.replace(',5,1920000,', ',5,0,', 1), raw.replace(',2496000,', ',1,', 1),
+                    raw.replace(',2880000,2880000\n', ',1,2880000\n', 1),
+                    raw.replace(',2880000,2880000\n', ',2880000,1\n', 1)]:
+            with self.assertRaises(ValueError):
+                bench.parse(bad, 'peer')
+        for mode in ('legacy', 'fixed', 'dynamic', 'diag'):
+            with self.assertRaises(ValueError):
+                bench.parse(raw, mode)
+
+    def test_peer_compares_same_batch_totals_and_rejects_mixed_series(self):
+        control = dict(restore='0', battery_peak='255')
+        for p, khz in bench.CLOCKS.items():
+            for t, ticks in [('start', 30), ('end', 50)]:
+                control[f'{t}.{p}.transitions'] = '1'
+                control[f'{t}.{p}.residency'] = f'{khz}:{ticks}'
+                control[f'{t}.{p}.actual'] = str(khz)
+        runs = [dict(start_utc=str(i), binary_sha256='abc', controller_sha256='xyz', mode='peer',
+                     before=self.info, after=dict(self.info, uptime='370'), csv=self.peer_csv(i),
+                     complete=True, control=control) for i in range(6)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            bench.compare(runs[:3], runs[3:])
+            self.assertIn('@2496000kHz peer=CPU7@2880000kHz', out.getvalue())
+            self.assertIn('total_cpu_ns all-valid base=112.73 ns/op ops=12672 slow=0/33', out.getvalue())
+            for delta in [dict(mode='fixed'), dict(binary_sha256='other'), dict(controller_sha256='other'),
+                          dict(control=control | {'restore': '2'}), dict(csv=self.csv('fixed'))]:
+                with self.assertRaises(ValueError):
+                    bench.compare(runs[:3], runs[3:5] + [runs[-1] | delta])
+
     def test_series_rejects_mixed_and_duplicate_data(self):
         runs = [dict(start_utc=str(i), binary_sha256='abc', controller_sha256='xyz', mode='dynamic',
                      before=self.info, after=dict(self.info, uptime='370'), csv=self.csv('dynamic', i),
