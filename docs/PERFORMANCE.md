@@ -66,8 +66,21 @@ Binder 以一次完成并归还缓冲的同步事务为单位。分核、分模�
   [离线复核](../tools/mi17_binder.py)：`python3 tools/mi17_binder.py "$AUDIT_ZIP" "$PROFILE" --llvm-profdata "$LLVM_PROFDATA"`。`0431fc8c` 的[九项映射](../patches/rust-binder-autofdo.map)与 `c524b15` 一致。逐项复算 192 条 AppliedSamples（186 条正权重），归档 TSV 入口均为原始 head + 1；历史包没有 IR。覆盖原 crate 的 9/138 项、12.62% 顶层权重，占全 Profile 0.1801%。`Thread::write` 和 ioctl 占九项权重的 56.8% 和 21.2%；`copy_transaction_data`、`reserve_new` 和 `Transaction::do_work` 等仍未映射。
 - [x] **B2** 仅给 Binder 的 rustc 生产阶段准备有固定摘要的映射，核验编译指令、当次 remarks 与 IR，拒绝外溢、重复应用和失效映射。无 MLGO、无额外对齐，不改变默认构建；测试错配和回退。
 
-  启用与回退见[编译策略](BUILDING.md#编译策略)。离线重放中，基线命令通过，历史组合被拒绝 13 项；用基线替回这 13 项的模拟命令及同名 LLVM 探针通过。这里只验证审计行为，没有独立候选内核或运行时结论。
-- [ ] **B3** B2 通过后单独构建，检查 `Thread::write`、ioctl、事务复制和冷命令外提后的调用、栈帧及最终布局。比较 0/4 KiB、等长普通/强对象事务及尾部，核实引用通知；达标后才扩展其他精确映射。
+  启用与回退见[编译策略](BUILDING.md#编译策略)。旧基线命令通过，历史组合被拒绝 13 项。用 `bafa94c` 的固定输入在隔离目录对真实 Binder 对象做关→开→关，rustc 只增加映射及两项诊断参数，消费 bitcode 的 Clang 命令不变。本次 IR 九项入口均为 head + 1，192 条 AppliedSamples 中 186 条为正，关闭后命令与整个对象逐字节复原。未链接候选 Image。
+- [ ] **B3** 独立构建后核对最终布局。比较 0/4 KiB、等长普通/强对象事务及尾部，核实引用通知；达标后才扩展其他精确映射。
+
+  下表左列数值为单对象 ELF 函数长度（不含下个入口的 KCFI）；其余为 `1d377a03` → `0431fc8c` 两个历史 Image 的静态观测。九项映射及八项事务链的跨度均比相应 ELF 长 4 B；排除 ELF 重定位位置后，分别核对 17,045 / 15,271 个指令字，无差异。**可以确认对象代码变化，不能借组合版推断独立链接地址或成本。**
+
+  | 路径 | ELF 字节 | 入口 SP 下调 B | 直接调用点 BL | 历史段变化 |
+  | --- | ---: | ---: | ---: | --- |
+  | `Thread::write` | 13324→2352 | 880→848 | 243→53 | 普通→hot |
+  | `rust_binder_ioctl` | 6096→6288 | 352→320 | 148→156 | 普通→unlikely |
+  | `transfer_binder_object` | 1736→2344 | 144→192 | 39→47 | 普通 |
+  | `copy_transaction_data` | 14824→14948 | 1328→1328 | 292→298 | 普通 |
+  | `reserve_new` | 9688→11388 | 464→448 | 176→220 | 普通 |
+  | `Transaction::do_work` | 8020→9024 | 976→976 | 164→188 | 普通 |
+
+  `write` 新直接调用 7 个死亡通知、freeze 与 looper 函数，独立函数共 10,112 B，主要是外提。相反，ioctl 的入口计数仅 1，`transfer_binder_object` 间接调用点从 0 增到 6，未映射的复制、分配和交付也改变。实机重点复核完整同步事务及强对象长尾，不按 `write` 缩小比例估算收益。
 
 ### C · 对象级 MLGO 与其他编译预筛
 

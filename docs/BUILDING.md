@@ -42,6 +42,14 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **Binder 单变量候选。** [固定参数](../.env)中 `RUST_BINDER_REMAP=0` 为基线，不传映射或 remark 参数。经授权的独立实验提交才设为 `1`，以 `RUST_BINDER_REMAP_SHA256` 核对[映射](../patches/rust-binder-autofdo.map)，只给 `rust_binder_main.o` 的 rustc 传参。预检只查当次重编对象；全量[命令审计](../tools/audit_compile_commands.py)另查 Binder 生产与消费阶段、重复应用、参数外溢和 MLGO/对齐混入，结合新建的 `binder-remarks/`、本次 rustc bitcode 和原始 Profile 生成 `binder-autofdo.current.tsv`。九项有一项失效即失败，不自动改名或降级。回退时仅撤销启用提交，复核实际命令无残留。
 
+**离线核对最终布局。** 两份交付件各按 `前缀-delivery.zip` 和同目录的 `前缀-audit.zip` 命名，先独立确认来源。[比较器](../tools/mi17_layout.py)核对交付清单、AK3、Image 和配套审计摘要，解析本项目 4 KiB arm64 Image 的 kallsyms。默认检查 Binder 九项及事务链，另可用 `--symbols` 指定完整名称。
+
+```bash
+python3 tools/mi17_layout.py "$BASE_DELIVERY" "$NEW_DELIVERY" --llvm-objdump "$LLVM_OBJDUMP" --calls
+```
+
+`span_B` 是到下一地址的跨度，不是 ELF 函数长度；单列末字（可能为下一入口 KCFI 或有效指令），其余仍可含填充。`SP` / `X29` 是相应基址的静态访存数，不是 spill 数。同长才按槽位区分同目标 B/BL 位移、疑似 ADR(P) 地址变化和其他差异。调用点在 stderr，`?` 不推测目标。实际命中和耗时须另测。
+
 ## 小米 17 运行时对照
 
 仅在明确获准后操作指定 `pudding`（SM8850、OTA08、4 KiB、Enforcing）。先关闭第三方调度干预，启动满 5 分钟，屏幕常亮、供电和前台一致、无其他操作。用 Zig 0.14.1 编译一次，整个对照保留**同一静态程序、控制器和采集协议**。以下 `$RELEASE` 为独立确认过的完整 `uname -r`；不能用现场自动读值代替预期值。每版按相同顺序分别采集，不混入 v1 或旧调度配置。
