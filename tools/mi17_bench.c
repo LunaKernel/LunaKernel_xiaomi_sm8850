@@ -340,6 +340,12 @@ int main(int argc, char **argv)
     CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
     if (fixed) CHECK(!raise(SIGSTOP));  // 等待设备端控制器完成限频和 renice
     CHECK(getpriority(PRIO_PROCESS, 0) == priority);
+#ifdef MI17_PATHS
+    int path_diagnostics(void);
+    CHECK(fixed);
+    return path_diagnostics();
+#endif
+#line 343
 #ifdef MI17_PEER
     int peer_diagnostics(void);
     CHECK(fixed);
@@ -402,8 +408,10 @@ int main(int argc, char **argv)
     return 0;
 }
 
-#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) > 1
+#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) + defined(MI17_PATHS) > 1
 #error "build diagnostic modes separately"
+#elif defined(MI17_PATHS)
+#include "mi17_paths.h"
 #elif defined(MI17_WINDOW)
 #include "mi17_window.h"
 #elif defined(MI17_PEER)

@@ -148,6 +148,25 @@ class ControlledTests(unittest.TestCase):
                                  f'-10,16000,20000,1,{other},{384*peer},{pk},{pk}')
         return '\n'.join(lines)
 
+    def test_paths_pair_order_and_work_units(self):
+        self.assertEqual(len({bench.binary(m) for m in bench.CLAMPED}), len(bench.CLAMPED))
+        source = (bench.ROOT / 'tools/mi17_paths.h').read_text(encoding='utf-8')
+        lines = [re.search(r'puts\("(round,cpu,.*?)"\);', source)[1]]
+        for cpu, name, r in bench.path_order():
+            khz = bench.CLOCKS[0 if cpu == 4 else 6]
+            lines.append(f'{r},{cpu},{name},{bench.PATHS[name]},10240,5120,{khz},{khz},0,0,0,0,-10,1')
+        raw = '\n'.join(lines)
+        stats = bench.summary(raw, 'paths')
+        self.assertEqual(len(stats), 10)
+        self.assertEqual(stats['4:lookup_first']['thread_ns'], 40)
+        self.assertEqual(stats['7:vma_teardown']['ns'], 10240)
+        self.assertEqual(stats['4:vma_split_merge']['valid'], 11)
+        for bad in [raw.replace('lookup_first,128', 'lookup_first,127', 1), raw.replace(',2496000,', ',1,', 1),
+                    raw.replace('vma_teardown,1,', 'vma_teardown,256,', 1), '\n'.join(lines[:-1]),
+                    '\n'.join([lines[0], lines[2], lines[1], *lines[3:]]), self.csv('fixed')]:
+            with self.assertRaises(ValueError):
+                bench.parse(bad, 'paths')
+
     def test_peer_pairing_and_protocol(self):
         self.assertEqual(len({bench.binary(m) for m in ('fixed', 'diag', 'peer')}), 3)
         self.assertIn('peer', bench.CLAMPED)

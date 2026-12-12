@@ -48,8 +48,11 @@ PEER_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt 
                 'nice p95_ns p99_ns supported peer_cpu peer_ns peer_khz_before peer_khz_after').split()
 COST = ('wall_ns', 'thread_ns')
 PEER_COST = COST + ('peer_ns', 'total_cpu_ns')
-SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER}
-CLAMPED = ('fixed', 'diag', 'peer', 'window')
+PATHS = dict(lookup_first=128, lookup_repeat=128, lookup_hit=128, vma_split_merge=512, vma_teardown=1)
+PATH_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt involuntary majflt voluntary '
+                'nice supported').split()
+SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER, 'paths': list(PATHS)}
+CLAMPED = ('fixed', 'diag', 'peer', 'window', 'paths')
 SWAP = ('pageout_256k', 'refault_256k')
 TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
     t for t in DIAG if t.startswith('binder_'))
@@ -131,15 +134,25 @@ def validate_peer(key, row, index):
     row['total_cpu_ns'] = row['thread_ns'] + row['peer_ns']
 
 
+def path_order():
+    blocks = [('lookup_first', 'lookup_repeat'), ('lookup_hit',), ('vma_split_merge',), ('vma_teardown',)]
+    for r in range(12):
+        shift = r % len(blocks)
+        for cpu in ((7, 4) if r % 2 else (4, 7)):
+            for block in blocks[shift:] + blocks[:shift]:
+                for name in block:
+                    yield cpu, name, r
+
+
 def parse(raw, mode='legacy'):
     samples = {}
-    order = window.order() if mode == 'window' else diag_order()
+    order = {'window': window.order, 'paths': path_order}.get(mode, diag_order)()
     reader = csv.DictReader(io.StringIO(raw))
-    for name, columns in (('peer', PEER_COLUMNS), ('window', window.COLUMNS)):
+    for name, columns in (('peer', PEER_COLUMNS), ('window', window.COLUMNS), ('paths', PATH_COLUMNS)):
         if (mode == name) != (reader.fieldnames == columns):
             raise ValueError(f'{name} columns do not match mode')
     for row in reader:
-        if mode in ('peer', 'window') and (None in row or None in row.values()):
+        if mode in ('peer', 'window', 'paths') and (None in row or None in row.values()):
             raise ValueError(f'malformed {mode} sample')
         key = (int(row['cpu']), row['test'], int(row['round']))
         if key in samples:
@@ -166,6 +179,8 @@ def parse(raw, mode='legacy'):
                 validate_peer(key, values, len(samples))
             elif mode == 'window':
                 window.validate(key, values, next(order, None))
+            elif mode == 'paths' and (key != next(order, None) or values['n'] != PATHS[key[1]]):
+                raise ValueError(f'paths order or work mismatch: {key}')
         samples[key] = values
     if mode == 'window':
         if next(order, None) is not None:
@@ -200,7 +215,7 @@ def summary(raw, mode='legacy'):
             result[f'{cpu}:{test}'] = dict(ns=m, valid=len(batches), p90_ns=sorted(wall)[(9 * len(wall)-1)//10],
                 mad_pct=100 * statistics.median(abs(x - m) for x in wall) / m,
                 thread_ns=statistics.median(series('thread_ns')),
-                cycles=None if mode in ('diag', 'peer') else statistics.median(series('cycles')) or None,
+                cycles=None if mode in ('diag', 'peer', 'paths') else statistics.median(series('cycles')) or None,
                 minflt=statistics.median(series('minflt')))
             if mode != 'legacy':
                 values = result[f'{cpu}:{test}']
@@ -213,7 +228,7 @@ def summary(raw, mode='legacy'):
                     values.update(load_ns=statistics.median(b['load_ns'] for b in batches),
                                   gap_ns=statistics.median(b['gap_ns'] for b in batches),
                                   ref_acks=sum(b['ref_acks'] for b in batches))
-                values.update(instructions=None if mode in ('diag', 'peer') else statistics.median(series('instructions')) or None,
+                values.update(instructions=None if mode in ('diag', 'peer', 'paths') else statistics.median(series('instructions')) or None,
                               majflt=statistics.median(series('majflt')),
                               preempted=sum(b['involuntary'] > 0 for b in batches))
                 if test in TAIL:
@@ -301,7 +316,8 @@ def validate_control(meta):
 
 def binary(mode):
     # 各模式使用互斥临时产物；peer 不改原 v2/diag 二进制。
-    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v1')}.get(mode, BINARY)
+    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v1'),
+            'paths': BINARY.with_name('luna-mi17-paths-v1')}.get(mode, BINARY)
 
 
 def execute(adb, mode, before, sha):
@@ -654,7 +670,7 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
     if len({x['binary_sha256'] for x in runs}) != 1:
         raise ValueError('benchmark binary mismatch')
     mode = base[0].get('mode', 'legacy')
-    if mode in ('peer', 'window') and (thp_experiment or not base[0].get('controller_sha256')):
+    if mode in ('peer', 'window', 'paths') and (thp_experiment or not base[0].get('controller_sha256')):
         raise ValueError(f'{mode} requires a fixed controller and unchanged policy')
     if any(x.get('mode', 'legacy') != mode or x.get('controller_sha256') != base[0].get('controller_sha256')
            for x in runs):
@@ -698,6 +714,9 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
     elif mode == 'peer':
         print('per futex round trip: total_cpu_ns = thread_ns (caller) + peer_ns; '
               'wall and per-batch p95/p99 are separate; both endpoint clocks verified')
+    elif mode == 'paths':
+        print('lookup: per fstatat; split_merge: per mprotect pair; teardown: per whole arena; '
+              'not kernel call counts or asynchronous reclaim CPU')
     costs = PEER_COST if mode == 'peer' else COST
     print(mode, 'ns/op; MAD% across independent runs; positive delta = lower latency')
     if mode != 'legacy':
@@ -817,7 +836,7 @@ if __name__ == '__main__':
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
     parser.add_argument('--mode', choices=(*CLAMPED, 'dynamic', 'ui'),
-                        help='fixed/diag/peer/window clamp both clusters, ui controls Settings; offline: select ZIP cohort')
+                        help='fixed/diag/peer/window/paths clamp both clusters, ui controls Settings; offline: select ZIP cohort')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
     parser.add_argument('--notes-sha256', help='window: expected SHA-256 of /sys/kernel/notes')
     parser.add_argument('--repeat-of', nargs=5, type=pathlib.Path, metavar='JSON',
@@ -831,7 +850,7 @@ if __name__ == '__main__':
         parser.error('--repeat-of and --notes-sha256 are for window recording only')
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
-            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|ui')
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|paths|ui')
         if args.mode == 'window':
             if args.runs != 5 or not re.fullmatch('[0-9a-f]{64}', args.notes_sha256 or ''):
                 parser.error('window requires --runs 5 and --notes-sha256 SHA256')

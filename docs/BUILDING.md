@@ -76,6 +76,7 @@ python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 | 模式 | Zig 宏 / 输出名（位于 `work/tools/`） | 用途与影响 |
 |---|---|---|
 | [window](../tools/mi17_window.h) | `MI17_WINDOW` / `luna-mi17-window-v1` | 独立测 Binder，不接全矩阵；五进程，预热后十轮，100 ms 窗口按实际次数和时间计算，另测固定次数、逐笔计时和 `gettid`。 |
+| [paths](../tools/mi17_paths.h) | `MI17_PATHS` / `luna-mi17-paths-v1` | 只读查找：每批 128 个新名字首次/重复 ENOENT，热命中作对照；VMA 拆合按一对 `mprotect`、销毁按整片 `munmap` 计。不清缓存，不能推定内核命中次数或异步回收成本。 |
 | [fixed / dynamic](../tools/mi17_bench.c) | 无 / `luna-mi17-bench-v2` | 定频综合负载或自然调频子集。定频含[内存与文件](../tools/mi17_memory.h)测试，对自身页换出、匿名 F2FS 临时写入每进程 3296 KiB，非持续压力或闪存吞吐。 |
 | [diag](../tools/mi17_diag.h) | `MI17_DIAGNOSTICS` / `luna-mi17-diag-v1` | 前序负载、普通与强对象事务；匿名 F2FS 每进程写入 1856 KiB。配对差为左减右，正值较慢；`ref_acks=0` 不证明覆盖确认路径。 |
 | [peer](../tools/mi17_peer.h) | `MI17_PEER` / `luna-mi17-peer-v1` | 同/跨簇 futex 往返，两端 CPU 在同批相加，不代表 Binder 服务端。 |
