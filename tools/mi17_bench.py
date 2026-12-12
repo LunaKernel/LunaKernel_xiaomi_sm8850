@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Record three independent SM8850 runs or compare two groups of saved runs."""
+"""Record or compare Xiaomi 17 runs; fixed microbenchmarks and dynamic WALT are separate cohorts."""
 import argparse
 import csv
 import datetime
@@ -8,16 +8,32 @@ import hashlib
 import io
 import json
 import pathlib
+import re
 import shlex
 import statistics
 import subprocess
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BINARY = ROOT / 'work/tools/luna-mi17-bench-v1'
+BINARY = ROOT / 'work/tools/luna-mi17-bench-v2'
+CONTROL = ROOT / 'tools/mi17_control.sh'
+POLICY = '/sys/devices/system/cpu/cpufreq/policy'
+CLOCKS = {0: 2496000, 6: 2880000}
 REMOTE = '/data/local/tmp/' + BINARY.name
 TESTS = ('user_control gettid stat open_close map_unmap fault_256k_nohuge '
          'fault_256k_default fault_4m_default pread_4k pread_64k unix_4k '
          'epoll_eventfd futex_roundtrip binder_version binder_ping').split()
+DYNAMIC = ('user_control gettid stat map_unmap fault_256k_default wake_gettid binder_version '
+           'binder_ping binder_ping_4k futex_roundtrip futex_cross sleep_500us').split()
+FIXED = TESTS + ('pread_16k clock_syscall sleep_500us vma_split_merge '
+                 'futex_wake_empty pipe_64 unix_64 wake_gettid futex_cross binder_ping_4k '
+                 'pageout_256k refault_256k fstat_fd stat_leaf stat_deep erofs_rand_4k erofs_mmap_hot '
+                 'fault_4k_default fault_16k_default fault_32k_default fault_64k_default touch_4k '
+                 'touch_64k touch_256k touch_256k_aligned_default touch_256k_aligned_huge release_256k '
+                 'mprotect_64k touch_cow_64k chase_4m f2fs_pwrite_4k f2fs_fdatasync f2fs_rand_4k').split()
+SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC}
+SWAP = ('pageout_256k', 'refault_256k')
+TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us')
 # No serial, app names, process lists or full command line in the evidence.
 PROBE = '''
 set -e
@@ -34,119 +50,241 @@ echo thermal=$(dumpsys thermalservice | sed -n 's/.*Thermal Status: //p' | sed -
 echo cpu_psi=$(sed -n '1p' /proc/pressure/cpu)
 echo memory=$(grep -E '^(MemAvailable|AnonHugePages|SwapFree):' /proc/meminfo)
 echo thp_stats=$(grep -E '^thp_fault_(alloc|fallback) ' /proc/vmstat)
-for f in /sys/class/power_supply/battery/{temp,status,capacity} /sys/block/zram0/comp_algorithm \
+echo selinux=$(getenforce)
+echo online=$(cat /sys/devices/system/cpu/online)
+echo vm=$(grep -E '^(pgfault|pgmajfault|pswpin|pswpout|compact_stall|allocstall_normal) ' /proc/vmstat)
+echo zram_only=$(awk 'NR==2 && $1 ~ /zram0$/ {z=1} END {print (z && NR==2)+0}' /proc/swaps)
+echo cpu_stat=$(grep -E '^cpu[4567] ' /proc/stat)
+for z in 13 26 78; do
+    dir=/sys/class/thermal/thermal_zone$z
+    echo zone$z=$(cat "$dir/type" "$dir/temp")
+done
+for f in /sys/class/power_supply/battery/{temp,status,capacity,current_now,voltage_now,charge_counter} \
+ /sys/block/zram0/{comp_algorithm,mm_stat,stat} /proc/pressure/{memory,io} \
+ /sys/kernel/mm/transparent_hugepage/hugepages-{16,32,64,2048}kB/stats/anon_fault_{alloc,fallback} \
  /sys/kernel/mm/transparent_hugepage/{enabled,defrag,hugepages-{16,32,64,2048}kB/enabled} \
- /sys/devices/system/cpu/cpufreq/policy{0,6}/{related_cpus,scaling_governor,scaling_max_freq,cpuinfo_max_freq} \
+ /sys/devices/system/cpu/cpufreq/policy{0,6}/{related_cpus,scaling_driver,scaling_governor,scaling_min_freq,scaling_max_freq,cpuinfo_max_freq,scaling_available_frequencies,stats/total_trans,stats/time_in_state} \
  /sys/devices/system/cpu/cpu{4,7}/regs/identification/midr_el1; do
-    echo "$f=$(cat "$f")"
+    echo "$f=$(tr '\\n' ' ' < "$f" | sed 's/ *$//')"
 done
 '''
 BATTERY = '/sys/class/power_supply/battery/'
 
 
-def parse(raw):
+def parse(raw, mode='legacy'):
     samples = {}
     for row in csv.DictReader(io.StringIO(raw)):
         key = (int(row['cpu']), row['test'], int(row['round']))
         if key in samples:
             raise ValueError(f'duplicate sample: {key}')
         values = {k: int(v) for k, v in row.items() if k != 'test'}
-        if min(values[k] for k in ('wall_ns', 'thread_ns', 'n')) <= 0:
+        if values['n'] <= 0 or (values.get('supported', 1) and min(values['wall_ns'], values['thread_ns']) <= 0):
             raise ValueError(f'invalid sample: {key}')
+        if mode != 'legacy':
+            if values['supported'] not in (0, 1) or any(v < 0 for k, v in values.items() if k != 'nice'):
+                raise ValueError(f'invalid counters: {key}')
+            if not values['supported'] and key[1] not in SWAP and not key[1].startswith(('erofs_', 'f2fs_')):
+                raise ValueError('mandatory test skipped')
+            if not values['khz_before'] or not values['khz_after']:
+                raise ValueError('missing frequency')
+            if values['nice'] != (-10 if mode == 'fixed' else 0):
+                raise ValueError('priority changed')
+            if mode == 'fixed' and not (values['khz_before'] == values['khz_after'] == CLOCKS[0 if key[0] == 4 else 6]):
+                raise ValueError(f'frequency drift: {key}')
+            if key[1] in TAIL and not 0 < values['p95_ns'] <= values['p99_ns']:
+                raise ValueError('missing request latency')
         samples[key] = values
-    if set(samples) != {(c, t, r) for c in (4, 7) for t in TESTS for r in range(12)}:
+    if set(samples) != {(c, t, r) for c in (4, 7) for t in SUITES[mode] for r in range(12)}:
         raise ValueError('incomplete or unknown benchmark run')
     return samples
 
 
-def summary(raw):
-    rows = parse(raw)
+def usable(row, test):
+    return row.get('supported', 1) and (test not in SWAP or row['evicted'] == 64)
+
+
+def summary(raw, mode='legacy'):
+    rows = parse(raw, mode)
     result = {}
     for cpu in (4, 7):
-        for test in TESTS:
+        for test in SUITES[mode]:
             batches = [rows[cpu, test, r] for r in range(1, 12)]  # round 0 warms caches
             if len({b['n'] for b in batches}) != 1:
                 raise ValueError('different batch sizes')
+            batches = [b for b in batches if usable(b, test)]
+            if len(batches) < 5:
+                result[f'{cpu}:{test}'] = dict(valid=len(batches), ns=None)
+                continue
             def series(key):
                 return [b[key] / b['n'] for b in batches]
             wall = series('wall_ns')
             m = statistics.median(wall)
-            result[f'{cpu}:{test}'] = dict(ns=m, p90_ns=sorted(wall)[9],
+            result[f'{cpu}:{test}'] = dict(ns=m, valid=len(batches), p90_ns=sorted(wall)[(9 * len(wall)-1)//10],
                 mad_pct=100 * statistics.median(abs(x - m) for x in wall) / m,
                 thread_ns=statistics.median(series('thread_ns')),
                 cycles=statistics.median(series('cycles')) or None,
                 minflt=statistics.median(series('minflt')))
+            if mode != 'legacy':
+                values = result[f'{cpu}:{test}']
+                values.update(instructions=statistics.median(series('instructions')) or None,
+                              majflt=statistics.median(series('majflt')),
+                              preempted=sum(b['involuntary'] > 0 for b in batches))
+                if test in TAIL:
+                    for k in ('p95_ns', 'p99_ns'):
+                        values[k] = statistics.median(b[k] for b in batches)
     return result
 
 
 def snapshot(adb):
     info = dict(s.split('=', 1) for s in adb('shell', 'su -c ' + shlex.quote(PROBE)).splitlines() if '=' in s)
-    if (info['device'], info['soc'], info['boot'], info['page']) != ('pudding', 'SM8850', '1', '4096'):
-        raise ValueError('requires a booted Xiaomi 17 SM8850 with 4K pages')
+    if (info['device'], info['soc'], info['boot'], info['page'], info['ota'], info['selinux'], info['online']) != (
+            'pudding', 'SM8850', '1', '4096', 'OS4.0.8.0.XPCCNXM', 'Enforcing', '0-7'):
+        raise ValueError('requires a booted Xiaomi 17 SM8850 OTA08 with 4K pages, SELinux and both clusters')
     return info
 
 
 def environment(info):
-    keys = ('device', 'soc', 'ota', 'page', 'state', 'thermal', BATTERY + 'status')
+    keys = ('device', 'soc', 'ota', 'page', 'state', 'thermal', 'selinux', 'online', 'zram_only', BATTERY + 'status')
     return {k: v for k, v in info.items() if k in keys or k.endswith(
-        ('/scaling_max_freq', '/scaling_governor', '/enabled', '/defrag'))}
+        ('/scaling_min_freq', '/scaling_max_freq', '/scaling_governor', '/scaling_driver', '/related_cpus',
+         '/midr_el1', '/comp_algorithm', '/enabled', '/defrag'))}
 
 
-def record(args, first=None):
-    def adb(*cmd, timeout=15):
-        return subprocess.run([args.adb, '-s', args.serial, *cmd], check=True, timeout=timeout,
-                              stdout=subprocess.PIPE, text=True, encoding='utf-8').stdout.strip()
-
-    sha = hashlib.sha256(BINARY.read_bytes()).hexdigest()
-    start = datetime.datetime.now(datetime.timezone.utc)
-    before = snapshot(adb)
-    print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
-    if float(before['uptime']) < 300:
+def ready(info):
+    if float(info['uptime']) < 300:
         raise ValueError('defer benchmark until at least five minutes after boot')
-    if first and (sha != first['binary_sha256'] or before['release'] != first['before']['release']
-                  or environment(before) != environment(first['before'])):
-        raise ValueError('series interrupted: binary, kernel or environment changed')
-    if int(before['thermal']) >= 2 or int(before[BATTERY+'temp']) >= 380:
-        raise ValueError('device too warm; defer benchmark')
-    if int(before[BATTERY+'capacity']) < 15:
-        raise ValueError('low battery; defer benchmark')
+    if not re.fullmatch(r'6\.12\.\d+-android16-luna-g[0-9a-f]{8}-4k', info['release']):
+        raise ValueError('unexpected kernel identity')
+    if info['state'] != 'Awake' or int(info['thermal']) >= 2 or int(info[BATTERY+'temp']) >= 380:
+        raise ValueError('device asleep or too warm; defer benchmark')
+    if int(info[BATTERY+'capacity']) < 15 or info['zram_only'] != '1':
+        raise ValueError('low battery or swap is not exclusively zram0')
+    for p, cpus in ((0, '0 1 2 3 4 5'), (6, '6 7')):
+        d = f'{POLICY}{p}/'
+        if info[d+'related_cpus'] != cpus or info[d+'scaling_governor'] != 'walt':
+            raise ValueError('unexpected CPU topology or governor')
+        if int(info[d+'scaling_min_freq']) >= int(info[d+'scaling_max_freq']):
+            raise ValueError('pre-existing frequency clamp')
+
+
+def connection(args):
+    def adb(*cmd, timeout=15, script=None):
+        return subprocess.run([args.adb, '-s', args.serial, *cmd], check=True, timeout=timeout,
+                              input=script.encode() if script else None, stdout=subprocess.PIPE).stdout.decode().replace('\r', '').strip()
+    return adb
+
+
+def fixed_script(before):
+    bounds = []
+    for p, target in CLOCKS.items():
+        d = f'{POLICY}{p}/'
+        lo, hi = (int(before[d + f'scaling_{k}_freq']) for k in ('min', 'max'))
+        if not 0 < lo <= target <= hi or str(target) not in before[d+'scaling_available_frequencies'].split():
+            raise ValueError('target outside available frequencies or existing limits')
+        bounds.append(f'lo{p}={lo} hi{p}={hi}')
+    control = ' '.join(bounds) + '\n' + CONTROL.read_text(encoding='utf-8')
+    # $! 属于当前 shell；只有受信任的控制脚本获得 root，子进程仍为 uid 2000。
+    return f'''set -eu
+{REMOTE} fixed </dev/null &
+pid=$!
+abort() {{ if [ "$(readlink /proc/$pid/exe)" = {REMOTE} ]; then kill -KILL "$pid"; fi; }}
+trap abort EXIT
+trap 'exit 1' HUP INT TERM
+su -c "pid=$pid; "{shlex.quote(control)} </dev/null
+wait "$pid"
+trap - EXIT
+'''
+
+
+def validate_control(meta):
+    if meta.get('restore') != '0' or not 0 < int(meta['battery_peak']) < 380:
+        raise ValueError('missing restore or thermal proof')
+    for p, target in CLOCKS.items():
+        def read(when, key):
+            return meta[f'{when}.{p}.{key}']
+        def residency(when):
+            return dict(tuple(map(int, item.split(':'))) for item in read(when, 'residency').split())
+        a, b = residency('start'), residency('end')
+        if (int(read('start', 'transitions')) != int(read('end', 'transitions')) or a.keys() != b.keys()
+                or b[target] <= a[target] or any(a[k] != b[k] for k in a if k != target)
+                or any(int(read(t, 'actual')) != target for t in ('start', 'end'))):
+            raise ValueError(f'policy{p} did not stay at {target} kHz')
+
+
+def execute(adb, mode, before, sha):
     adb('shell', f'test ! -e {REMOTE} && test ! -L {REMOTE}')
     adb('push', str(BINARY), REMOTE)
     def verify():
-        if adb('shell', f'sha256sum {REMOTE}').split()[0] != sha:
+        if adb('shell', f'test -f {REMOTE} && test ! -L {REMOTE} && sha256sum {REMOTE}').split()[0] != sha:
             raise ValueError('unexpected remote file; refusing execution or removal')
     try:
         verify()
         adb('shell', f'chmod 700 {REMOTE}')
-        raw = adb('shell', 'timeout -k 2 90 ' + REMOTE, timeout=100)
+        if mode == 'fixed':
+            return adb('shell', '-T', 'sh -s', script=fixed_script(before), timeout=60)
+        return adb('shell', f'timeout -k 2 45 {REMOTE} dynamic', timeout=55)
     finally:
         verify()
         adb('shell', 'rm ' + REMOTE)
-    after = snapshot(adb)
-    if before['release'] != after['release'] or float(after['uptime']) < float(before['uptime']):
-        raise ValueError('kernel changed during recording')
-    data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, after=after,
-                csv=raw, summary=summary(raw))
-    out = ROOT / 'evidence/device' / start.strftime('mi17-%Y%m%dT%H%M%SZ.json')
+
+
+def record(args, first=None):
+    adb = connection(args)
+    sha = hashlib.sha256(BINARY.read_bytes()).hexdigest()
+    start = datetime.datetime.now(datetime.timezone.utc)
+    before = snapshot(adb)
+    print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
+    ready(before)
+    if before['release'] != args.release:
+        raise ValueError('wrong kernel release')
+    if first and (sha != first['binary_sha256'] or before['version'] != first['before']['version']
+                  or environment(before) != environment(first['before'])):
+        raise ValueError('series interrupted: binary, kernel or environment changed')
+    if args.mode == 'fixed':
+        fixed_script(before)  # 上传前排除不可用频点
+    data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, mode=args.mode, complete=False,
+                controller_sha256=hashlib.sha256(CONTROL.read_bytes()).hexdigest())
+    out = ROOT / 'evidence/device' / start.strftime(f'mi17-{args.mode}-%Y%m%dT%H%M%S%fZ.json')
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open('x', encoding='utf-8') as stream:
-        json.dump(data, stream, indent=2)
-        stream.write('\n')
-    print(out)
+        print(out, flush=True)
+        try:
+            try:
+                raw = execute(adb, args.mode, before, sha).splitlines()
+                data['control'] = dict(line[1:].split('=', 1) for line in raw if line.startswith('@'))
+                data['csv'] = '\n'.join(line for line in raw if not line.startswith('@'))
+            finally:
+                after = data['after'] = snapshot(adb)
+                if environment(before) != environment(after):
+                    changed = set(environment(before).items()) ^ set(environment(after).items())
+                    raise ValueError(f'verify restoration; environment changed: {changed}')
+            ready(after)
+            if before['version'] != after['version'] or float(after['uptime']) <= float(before['uptime']):
+                raise ValueError('kernel changed during recording')
+            if args.mode == 'fixed':
+                validate_control(data['control'])
+            data['summary'] = summary(data['csv'], args.mode)
+            data['complete'] = True
+        finally:
+            json.dump(data, stream, indent=2)
+            stream.write('\n')
     return data
 
 
-def matched(runs, cpu, test):
+def matched(runs, cpu, test, dynamic=False, by_fault=True, metric='wall_ns'):
     # 每轮至少 5 批匹配，且各轮等权。大页成功、回退和混合批次不能互相替代。
     bins = []
     for samples in runs:
         groups = {}
         for r in range(1, 12):
             row = samples[cpu, test, r]
+            if not usable(row, test):
+                continue
             khz = row['khz_before']
-            if khz > 0 and khz == row['khz_after']:
-                faults = row['minflt'] / row['n'] if test.startswith('fault_') else None
-                groups.setdefault((khz, faults), []).append(row['wall_ns'] / row['n'])
+            if dynamic or (khz > 0 and khz == row['khz_after']):
+                faults = row['minflt'] / row['n'] if by_fault and test.startswith(('fault_', 'touch_')) else None
+                value = row[metric] if metric.startswith('p9') else row[metric] / row['n']
+                groups.setdefault((0 if dynamic else khz, faults), []).append(value)
         bins.append(groups)
     keys = set.intersection(*(set(g) for g in bins))
     if not keys:
@@ -158,39 +296,77 @@ def matched(runs, cpu, test):
     return key, counts, [statistics.median(g[key]) for g in bins]
 
 
-def compare(base, new):
-    runs = base + new
-    if min(len(base), len(new)) < 3:
+def compare(base, new=None, thp_experiment=False):
+    groups = (base,) if new is None else (base, new)
+    runs = base + (new or [])
+    if min(map(len, groups)) < 3:
         raise ValueError('need at least three independent runs per kernel')
     if len({x['start_utc'] for x in runs}) != len(runs):
         raise ValueError('duplicate run')
     if len({x['binary_sha256'] for x in runs}) != 1:
         raise ValueError('benchmark binary mismatch')
-    for group in (base, new):
-        if len({x[t]['release'] for x in group for t in ('before', 'after')}) != 1:
+    mode = base[0].get('mode', 'legacy')
+    if any(x.get('mode', 'legacy') != mode or x.get('controller_sha256') != base[0].get('controller_sha256')
+           for x in runs):
+        raise ValueError('mixed protocols')
+    for group in groups:
+        if len({(x[t]['release'], x[t].get('version')) for x in group for t in ('before', 'after')}) != 1:
             raise ValueError('mixed kernel releases within group')
-    for x in runs:
-        display_identity(x)
-        if float(x['before']['uptime']) < 300:
-            raise ValueError('exclude early boot runs from steady-state comparison')
-        for t in ('before', 'after'):
-            if environment(x[t]) != environment(base[0]['before']):
-                raise ValueError('device, OTA or runtime environment mismatch')
-    rows = [parse(x['csv']) for x in runs]
-    print('cpu:test                    base ns/op   new ns/op   delta+%  matched batches; run medians (ns/op)')
+        for x in group:
+            display_identity(x)
+            if float(x['before']['uptime']) < 300:
+                raise ValueError('exclude early boot runs from steady-state comparison')
+            for t in ('before', 'after'):
+                if environment(x[t]) != environment(group[0]['before']):
+                    raise ValueError('device, OTA or runtime environment mismatch')
+                if mode != 'legacy':
+                    ready(x[t])
+            if mode != 'legacy':
+                if not x['complete'] or float(x['after']['uptime']) <= float(x['before']['uptime']):
+                    raise ValueError('incomplete run')
+                if mode == 'fixed':
+                    validate_control(x['control'])
+    if mode != 'legacy':
+        if len({x['csv'] for x in runs}) != len(runs):
+            raise ValueError('duplicate samples')
+        temps = [int(x[t][BATTERY + 'temp']) for x in runs for t in ('before', 'after')]
+        if max(temps) - min(temps) > 30:
+            raise ValueError('battery temperature spread exceeds 3 C')
+    diff = set(environment(base[0]['before']).items()) ^ set(environment(groups[-1][0]['before']).items())
+    if diff and (not thp_experiment or not all(k.startswith('/sys/kernel/mm/transparent_hugepage/') for k, _ in diff)):
+        raise ValueError(f'cross-group environment mismatch: {diff}')
+    if thp_experiment:
+        print('THP policy experiment, inclusive fault paths:', sorted(diff))
+    rows = [parse(x['csv'], mode) for x in runs]
+    print(mode, 'ns/op; MAD% across independent runs; positive delta = lower latency')
     for cpu in (4, 7):
-        for test in TESTS:
+        for test in SUITES[mode]:
             name = f'{cpu}:{test}'
-            match = matched(rows, cpu, test)
-            if not match:
-                print(f'{name:25} insufficient matching batches')
-                continue
-            (khz, faults), counts, medians = match
-            a = statistics.median(medians[:len(base)])
-            b = statistics.median(medians[len(base):])
-            path = '' if faults is None else f' faults/op={faults:g}'
-            print(f'{name:25} {a:11.2f} {b:11.2f} {100*(1-b/a):+8.2f}% '
-                  f'@{khz}kHz{path} n={counts};', [round(x, 2) for x in medians])
+            if len({s[cpu, test, r]['n'] for s in rows for r in range(12)}) != 1:
+                raise ValueError('batch sizes changed')
+            metrics = ['wall_ns', 'thread_ns']
+            if test in TAIL and mode != 'legacy':
+                metrics += ['p95_ns', 'p99_ns']
+            for metric in metrics:
+                match = matched(rows, cpu, test, mode == 'dynamic', not thp_experiment, metric)
+                if not match:
+                    print(f'{name:30} insufficient matching batches')
+                    break
+                (khz, faults), counts, medians = match
+                a = statistics.median(medians[:len(base)])
+                delta = ''
+                if new:
+                    b = statistics.median(medians[len(base):])
+                    delta = f' -> {b:11.2f} ({100*(1-b/a):+7.2f}%) MAD {mad(medians[len(base):]):.2f}%'
+                path = '' if faults is None else f' faults/op={faults:g}'
+                clock = f'@{khz}kHz' if khz else 'WALT (all clocks)'
+                print(f'{name:30} {metric:10} {a:11.2f} MAD {mad(medians[:len(base)]):5.2f}%{delta} '
+                      f'{clock}{path} n={counts};', [round(x, 2) for x in medians])
+
+
+def mad(values):
+    m = statistics.median(values)
+    return 100 * statistics.median(abs(x - m) for x in values) / m
 
 
 def display_identity(x):
@@ -199,34 +375,63 @@ def display_identity(x):
 
 
 def record_series(args):
+    runs = getattr(args, 'runs', 3)
+    if runs < 3:
+        raise ValueError('need at least three independent runs')
     first = None
-    for i in range(3):
-        print(f'Run {i+1}/3', flush=True)
+    results = []
+    started = time.monotonic()
+    for i in range(runs):
+        if time.monotonic() - started > 150:
+            raise TimeoutError('series budget exhausted; retained partial evidence')
+        print(f'Run {i+1}/{runs}', flush=True)
         data = record(args, first)
         first = first or data
+        results.append(data)
         display_identity(data)
         if environment(data['after']) != environment(first['before']):
             raise ValueError('runtime environment changed; retained partial evidence')
-        print('cpu:test                     ns/op    MAD%    p90 batch   cycles/op  faults/op')
-        for k, v in data['summary'].items():
-            print(f"{k:25} {v['ns']:9.2f} {v['mad_pct']:7.2f} {v['p90_ns']:12.2f} "
-                  f"{v['cycles'] if v['cycles'] else '-':>11} {v['minflt']:10.2f}")
+    return results
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adb', default='adb')
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--serial', help='upload, run as shell, then remove the verified benchmark only')
+    group.add_argument('--serial', help='explicitly authorized device only')
     group.add_argument('--compare', type=pathlib.Path, nargs='+', metavar='BASE')
+    group.add_argument('--summarize', type=pathlib.Path, nargs='+', metavar='RUN')
     parser.add_argument('--new', type=pathlib.Path, nargs='+', metavar='NEW')
+    parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
+    parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
+    parser.add_argument('--mode', choices=('fixed', 'dynamic', 'ui'),
+                        help='fixed temporarily clamps both clusters; ui force-stops Settings and sends Home/swipe')
+    parser.add_argument('--release', help='required exact expected kernel release for recording')
     args = parser.parse_args()
     if args.serial:
-        if args.new:
-            parser.error('--new requires --compare')
-        record_series(args)
-    elif not args.new or min(len(args.compare), len(args.new)) < 3:
-        parser.error('use --compare BASE1 BASE2 BASE3 --new NEW1 NEW2 NEW3')
+        if not args.mode or not args.release or args.new or args.thp_experiment:
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|ui')
+        if args.mode == 'ui':
+            import mi17_ui
+            def ui_snapshot(adb):
+                info = snapshot(adb)
+                if info['release'] != args.release:
+                    raise ValueError('wrong kernel release')
+                return info
+            mi17_ui.record_ui(connection(args), ui_snapshot, ROOT, args.runs)
+        else:
+            compare(record_series(args))
+    elif bool(args.compare) != bool(args.new) or args.mode or args.release:
+        parser.error('use --summarize RUN... or --compare BASE... --new NEW...')
     else:
-        compare(*([json.loads(p.read_text(encoding='utf-8')) for p in group_paths]
-                  for group_paths in (args.compare, args.new)))
+        def load(paths):
+            return [json.loads(p.read_text(encoding='utf-8')) for p in paths]
+        base = load(args.summarize or args.compare)
+        new = load(args.new) if args.new else None
+        if 'component' in base[0]:
+            import mi17_ui
+            if not new or len(base) != 1 or len(new) != 1 or args.thp_experiment:
+                parser.error('use --compare UI_BASE --new UI_NEW')
+            mi17_ui.compare_ui(base[0], new[0])
+        else:
+            compare(base, new, args.thp_experiment)

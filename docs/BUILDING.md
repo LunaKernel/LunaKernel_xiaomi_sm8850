@@ -40,17 +40,29 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 ## 小米 17 运行时对照
 
-在仓库根目录用 Zig 0.14.1 交叉编译一次，后续复用**同一二进制**。运行前确认 ADB 指向获准测试的 `pudding`、已允许 `su` 只读采集环境、手机静置且屏幕与供电状态一致。启动至少 5 分钟且负载稳定后，每版执行一次 `--serial`，自动独立运行三次，不将一次内的批次当作三次测试。中断保留原始记录，不择优补样。它临时上传到 `/data/local/tmp/luna-mi17-bench-v1`，普通 shell 限时执行，核对摘要后删除；不锁频、清缓存或改变系统策略。原始批次、二进制摘要和前后环境写到 `evidence/device/`，不提交。
+仅在明确获准后操作指定 `pudding`（SM8850、OTA08、4 KiB、Enforcing）。先关闭第三方调度干预，启动满 5 分钟，屏幕常亮、供电和前台一致、无其他操作。用 Zig 0.14.1 编译一次，整个对照保留**同一静态程序、控制器和采集协议**。以下 `$RELEASE` 为独立确认过的完整 `uname -r`；不能用现场自动读值代替预期值。每版按相同顺序分别采集，不混入 v1 或旧调度配置。
 
 ```bash
 mkdir -p work/tools
 zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
-  tools/mi17_bench.c -o work/tools/luna-mi17-bench-v1
-python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL"
-python3 tools/mi17_bench.py --compare "$BASE1" "$BASE2" "$BASE3" --new "$NEW1" "$NEW2" "$NEW3"
+  tools/mi17_bench.c -o work/tools/luna-mi17-bench-v2
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode fixed
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode dynamic
+# UI 须另获准强停系统设置、回桌面和滑动
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode ui
+# 每个数组只含同一种模式本次整组的原始记录，不能择优删样
+python3 tools/mi17_bench.py --summarize "${BASE[@]}"
+python3 tools/mi17_bench.py --compare "${BASE[@]}" --new "${NEW[@]}"
+python3 tools/mi17_bench.py --compare "$UI_BASE" --new "$UI_NEW"
 ```
 
-CPU 4/7 交替运行，预热后取 11 批的单次均值中位数、MAD 和批均值 P90，不是单请求尾延迟。对照要求每版至少三份独立记录，取所有运行都满足起止同频且各至少 5 批的交集；匿名缺页另按每次操作的实际缺页数分组，避免把大页命中率变化算作优化。各次先取批次中位数，组内再取中位数，正百分比为耗时下降。对照保留每次结果，频率端点不能排除批内变频，也不能反映 Binder 服务端频率。PMU 不可用显示 `-`。先看纯用户态对照和温控、频率上限，再看 Binder（服务管理器同步 PING 和版本 ioctl 分开）、同簇跨核唤醒、VFS 缓存读、匿名缺页、Unix 套接字及 epoll。差值落在自然离散范围或缺少同频样本时不下性能结论。该基准不代表冷启动、闪存吞吐或实机功能验收。
+**隔离与恢复。** 每次微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，校验 SHA-256 后 `chmod 700`，执行完复核再删除。`su` 读环境；仅 `fixed` 另用 [控制器](../tools/mi17_control.sh) 核对暂停的子进程，对其 `renice -n -10`，把 policy0/6 的上下限临时收窄到 2496000/2880000 kHz，不提高原上限。设备端在退出、异常和 HUP/INT/TERM 时恢复并回读两簇原始 min/max，宿主复核前后快照。控制器本身遭 SIGKILL 等情形无法靠 trap 保证恢复，断连须先核实原值，异常立即停止，不盲目重试。`dynamic` 保持 WALT 和 nice 0，保留变频批次，不能解释为同频收益。两者都为普通调度，绑 CPU4/7；同簇对端 5/6，跨簇 7/4。亲和性和优先级随进程退出，不改 governor、温控、THP、ZRAM 配置或清缓存。
+
+**负载与边界。** [主程序](../tools/mi17_bench.c)和[内存、文件负载](../tools/mi17_memory.h)定频共 48 项，动态复测其中 12 项。覆盖用户循环、系统调用、路径深浅和 4/16/64 KiB 热读、EROFS 热映射、VMA 拆并、匿名缺页与单独首次写/释放、COW、依赖读、Unix/pipe、epoll、空唤醒、同/跨簇 futex、短休眠后突发、500 μs 定时等待、Binder VERSION 与 0/4 KiB 同步 PING。PING 包含服务端，不能只归因于驱动或调用核。`MADV_HUGEPAGE` 是建议，不证明 mTHP 已分配。只对自身 256 KiB 可压缩页做 `MADV_PAGEOUT`，仅全 64 页实际非驻留的批次可用；不能代表持续内存压力。F2FS 仅匿名 `O_TMPFILE|O_EXCL` 缓存覆盖、随机读和单独 `fdatasync`，每进程 3296 KiB 逻辑写入，退出即回收；不支持时跳过，不当作闪存吞吐。
+
+**证据。** 默认每组 5 次独立启动（`--runs` 3–9），微基准每进程 40 秒闹钟，组内 150 秒后不再起新进程。每核交替跑 12 轮，丢弃第 0 轮，按每次至少 5 个可比批次先取中位数，再对独立运行等权取中位数和 MAD。记录 wall/thread、缺页、切换、频率、批均值 P90；Binder PING、双线程 futex 和定时等待另计批内逐请求 P95/P99（包含计时开销，定时等待含请求的 500 μs）。PMU cycles/instructions 仅调用线程，不可用记录 errno/空值。`evidence/device/` 保留原始批次、前后状态与不完整记录，不提交。比较拒绝混用模式、内核组内身份变化、重复或残缺记录、环境漂移、温差超过 3 °C；定频另验两簇驻留增量、零切换、实际频点及批次端点。缺页路径默认匹配实际 `minflt/n`；仅在有意测试 THP 策略时显式加 `--thp-experiment`，展示策略差别，计入所有命中/回退成本。正差值指耗时下降；对照项漂移、样本不足或差值落在噪声内不下结论。
+
+**独立 UI。** 仅机主已解锁、无通话/浮窗、原生竖屏桌面且全程勿触。恢复原策略后，[UI 采集](../tools/mi17_ui.py)每轮强停并冷启系统设置、HOME、热启、首页短滑一次，最后停留设置。55 秒调度预算；校验焦点、全屏和启动状态，失败停止。只计设置新增 HWUI 帧，不清统计。进程冷启不是清缓存冷启，帧完成耗时不是屏幕实际呈现时间。均不替代实机功能、长时间功耗和稳定性验收。
 
 ## 交付与身份
 
