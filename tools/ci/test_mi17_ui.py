@@ -55,7 +55,9 @@ class UiTests(unittest.TestCase):
         adb = mock.Mock()
         with self.assertRaises(ValueError):
             ui.record_ui(adb, lambda _: INFO, None, 2)
-        for bad in [dict(state='Asleep'), dict(device='other'), dict(ota='other'), dict(thermal='2')]:
+        self.assertEqual(ui.environment(INFO | dict(uptime='58'))['uptime'], '58')
+        for bad in [dict(boot='0'), dict(uptime='nan'), dict(state='Asleep'), dict(device='other'),
+                    dict(ota='other'), dict(thermal='2')]:
             with self.assertRaises(ValueError):
                 ui.record_ui(adb, lambda _: INFO | bad, None)
         adb.assert_not_called()

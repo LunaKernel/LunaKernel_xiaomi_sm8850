@@ -115,7 +115,7 @@ def environment(info):
             BATTERY + 'temp', BATTERY + 'status', BATTERY + 'capacity')
     state = {k: info[k] for k in keys}
     if (tuple(state[k] for k in keys[:6]) != ('pudding', 'SM8850', 'OS4.0.8.0.XPCCNXM', '1', '4096', 'Awake')
-            or float(state['uptime']) < 300 or int(state['thermal']) >= 2
+            or not 0 < float(state['uptime']) < float('inf') or int(state['thermal']) >= 2
             or int(state[BATTERY + 'temp']) >= 380 or int(state[BATTERY + 'capacity']) < 15):
         raise ValueError('requires an awake, steady Xiaomi 17 OTA08')
     state.update({k: v for k, v in info.items() if k.endswith((

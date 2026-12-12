@@ -170,13 +170,66 @@ class ControlledTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.parse(raw, mode)
 
-    def test_peer_compares_same_batch_totals_and_rejects_mixed_series(self):
+    def control(self):
         control = dict(restore='0', battery_peak='255')
         for p, khz in bench.CLOCKS.items():
             for t, ticks in [('start', 30), ('end', 50)]:
                 control[f'{t}.{p}.transitions'] = '1'
                 control[f'{t}.{p}.residency'] = f'{khz}:{ticks}'
                 control[f'{t}.{p}.actual'] = str(khz)
+        return control
+
+    def test_process_sampling_preserves_multiplicity_and_time_blocks(self):
+        a, b = [100, 100, 100, 100, 200], [100] * 5
+        # 重抽五次，异常值出现次数服从 Bin(5, 1/5)，2.5% 和 97.5% 分位数为 0 和 3。
+        self.assertEqual(bench.process_sensitivity(a, b, 10),
+                         dict(delta=2, shift=0, band=(0, 6), single=(0, 2.5), adjacent=(0, 10/3)))
+        self.assertEqual(bench.process_sensitivity(b, a, 10)['band'], (-6, 0))
+        self.assertEqual(bench.process_sensitivity(a, a, 10)['band'], (-4, 4))  # 两侧不能同号配对抽
+        self.assertEqual(bench.process_sensitivity([200, 100, 100, 100, 200], b, 10)['adjacent'],
+                         (10/3, 20/3))  # 时间块不首尾相连
+        with self.assertRaises(ValueError):
+            bench.process_sensitivity(a + [100], b, 10)
+
+    def test_fixed_ping_uses_complete_processes_only_after_comparison_gates(self):
+        def run(i):
+            # 两核反向波动，四格总量不变。A 每轮 CPU4 4k 多 100 ns，预热的巨大差异应排除。
+            def change(match):
+                r, cpu, test = match.group(1, 2, 3)
+                v = 300 + i * (10 if cpu == '4' else -10)
+                if i < 5 and cpu == '4' and test == 'binder_ping_4k':
+                    v += 100 if int(r) else 90000
+                return f'{r},{cpu},{test},10,500,{v},'
+            raw = re.sub(r'(?m)^(\d+),([47]),(binder_ping(?:_4k)?),10,\d+,300,', change, self.csv('fixed', i))
+            before = self.info | {'uptime': str(350+20*i), 'cpu_psi': 'some avg10=1.0 total=100'}
+            after = before | {'uptime': str(370+20*i), 'cpu_psi': f'some avg10=1.0 total={200100 if i < 5 else 400100}'}
+            start = f'2026-12-12T12:{i//3:02d}:{20*(i%3):02d}+00:00'
+            return dict(start_utc=start, binary_sha256='abc', controller_sha256='xyz', mode='fixed',
+                        before=before, after=after, csv=raw, complete=True, control=self.control())
+        a, b = [run(i) for i in reversed(range(5))], [run(i) for i in range(5, 10)]
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            bench.compare(a, b)
+        lines = buf.getvalue().splitlines()
+        primary = next(s for s in lines if s.startswith('PING thread_ns all:equal'))
+        self.assertIn('saving=+2.50 HL=+2.50 band=[+2.50,+2.50] single=[+2.50,+2.50] adjacent=[+2.50,+2.50]',
+                      primary)
+        self.assertIn('runs= [30.0, 31.0, 32.0, 33.0, 34.0,', next(s for s in lines if 'thread_ns cpu4:empty' in s))
+        self.assertTrue(any('cpu4:4k-empty' in s and 'saving=+10.00' in s for s in lines))
+        self.assertIn('context CPU PSI some %: [1.00,1.00] [2.00,2.00] DISJOINT (diagnostic only)', lines)
+        self.assertIn('same release: check repeatability, not an optimization', lines)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            bench.compare(a)
+            bench.compare(a[:3], b)
+            bench.compare(a, b[:-1] + [b[-1] | {'start_utc': '2026-12-12T13:00:00+00:00'}])
+            b[0]['after'][bench.BATTERY+'temp'] = '281'
+            with self.assertRaisesRegex(ValueError, 'temperature'):
+                bench.compare(a, b)
+        self.assertIn('requires five processes', buf.getvalue())
+        self.assertIn('inconsistent process window', buf.getvalue())
+        self.assertNotIn(' band=', buf.getvalue())
+
+    def test_peer_compares_same_batch_totals_and_rejects_mixed_series(self):
+        control = self.control()
         runs = [dict(start_utc=str(i), binary_sha256='abc', controller_sha256='xyz', mode='peer',
                      before=self.info, after=dict(self.info, uptime='370'), csv=self.peer_csv(i),
                      complete=True, control=control) for i in range(6)]
@@ -261,6 +314,17 @@ class ControlledTests(unittest.TestCase):
         self.assertIn('all-valid (descriptive)', text)
         self.assertIn('matched base=100.00', text)
         self.assertIn('new=100.00 ns/op ops=150 slow=0/15', text)
+
+    def test_completed_boot_does_not_require_five_minutes(self):
+        info = self.info | dict(boot='1', uptime='75.5')
+        bench.ready(info)
+        for bad in (dict(boot='0'), dict(uptime='nan'), dict(uptime='-1')):
+            with self.assertRaises(ValueError):
+                bench.ready(info | bad)
+        runs = [dict(start_utc=str(i), binary_sha256='abc', mode='dynamic', before=info,
+                     after=info | dict(uptime='80'), csv=self.csv('dynamic', i), complete=True) for i in range(3)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.compare(runs)
 
     def test_must_not_expand_existing_frequency_limits(self):
         bench.ready(self.info)

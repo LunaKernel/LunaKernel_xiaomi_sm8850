@@ -7,6 +7,7 @@ import csv
 import datetime
 import hashlib
 import io
+import itertools
 import json
 import pathlib
 import re
@@ -224,8 +225,8 @@ def environment(info):
 
 
 def ready(info):
-    if float(info['uptime']) < 300:
-        raise ValueError('defer benchmark until at least five minutes after boot')
+    if not 0 < float(info['uptime']) < float('inf') or info.get('boot', '1') != '1':
+        raise ValueError('invalid uptime or incomplete boot')
     if not re.fullmatch(r'6\.12\.\d+-android16-luna-g[0-9a-f]{8}-4k', info['release']):
         raise ValueError('unexpected kernel identity')
     if info['state'] != 'Awake' or int(info['thermal']) >= 2 or int(info[BATTERY+'temp']) >= 380:
@@ -465,6 +466,133 @@ def report_diag(rows, split):
                 print(f'{cpu}:{left} - {right} {metric}: base={values[:split]} new={values[split:]}')
 
 
+def process_sensitivity(a, b, ops):
+    """两组按时间排序的五进程总耗时；每进程工作量相同，返回 ns/op。"""
+    if len(a) != 5 or len(b) != 5 or ops <= 0:
+        raise ValueError('requires five process totals per group and positive workload')
+    # 每侧 5^5 个有序重抽结果，按整数总耗时合并等值项，保留重数。
+    # 两侧独立抽取；同进程内的核、载荷和轮次已合计，不能拆开抽。
+    left, right = (Counter(map(sum, itertools.product(v, repeat=5))) for v in (a, b))
+    weights = Counter()
+    for x, nx in left.items():
+        for y, ny in right.items():
+            weights[x-y] += nx * ny
+    ordered = sorted(weights)
+
+    def quantile(per_mille):
+        # 经验分布逆 CDF，取累计权重第一次达到分位点的位置。
+        rank = (5**10 * per_mille + 999) // 1000
+        for value in ordered:
+            rank -= weights[value]
+            if rank <= 0:
+                return value / (5 * ops)
+
+    # 相邻进程可能同受干扰。两侧各去掉一个连续块，穷举所有位置，不择优。
+    def omit(width):
+        def remaining(v):
+            return [sum(v) - sum(v[i:i+width]) for i in range(6 - width)]
+        gaps = [(x - y) / ((5 - width) * ops) for x in remaining(a) for y in remaining(b)]
+        return min(gaps), max(gaps)
+
+    return dict(delta=(sum(a) - sum(b)) / (5 * ops),
+                shift=statistics.median(x - y for x in a for y in b) / ops,
+                band=(quantile(25), quantile(975)), single=omit(1), adjacent=omit(2))
+
+
+def report_context(groups):
+    # PSI 覆盖采样窗口，可能包含负载本身的影响；只提示环境差异，不据此删样或回归校正。
+    def psi(run):
+        before, after = run['before'], run['after']
+        ticks = [re.search(r'\btotal=(\d+)\b', t.get('cpu_psi', '')) for t in (before, after)]
+        if not all(ticks):
+            return None
+        us = int(ticks[1][1]) - int(ticks[0][1])
+        return us / (10000 * (float(after['uptime']) - float(before['uptime']))) if us >= 0 else None
+
+    for label, values in (
+            ('start uptime/s', [[float(r['before']['uptime']) for r in g] for g in groups]),
+            ('battery/C', [[int(r[t][BATTERY+'temp'])/10 for r in g for t in ('before', 'after')] for g in groups]),
+            ('CPU PSI some %', [[psi(r) for r in g] for g in groups])):
+        if any(None in series for series in values):
+            print(f'context {label}: unavailable')
+            continue
+        ranges = [(min(series), max(series)) for series in values]
+        separate = max(lo for lo, hi in ranges) > min(hi for lo, hi in ranges)
+        print(f'context {label}:', ' '.join(f'[{lo:.2f},{hi:.2f}]' for lo, hi in ranges),
+              'DISJOINT (diagnostic only)' if separate else '')
+
+
+def report_fixed_ping(groups, rows):
+    # 只为标准五进程组追加分析，其他组继续使用原始累计报告，不从大组截取五次。
+    if any(len(g) != 5 for g in groups):
+        print('fixed PING sensitivity skipped: requires five processes in each group')
+        return
+    tests = ('binder_ping', 'binder_ping_4k')
+    sizes = {run[c, t, r]['n'] for run in rows for c in (4, 7) for t in tests for r in range(1, 12)}
+    if len(sizes) != 1:
+        print('fixed PING sensitivity skipped: unequal workloads across cores or payloads')
+        return
+    ops = 11 * sizes.pop()
+    ordered = []
+    for j, group in enumerate(groups):
+        try:
+            starts = [datetime.datetime.fromisoformat(r['start_utc']) for r in group]
+        except (TypeError, ValueError):
+            print('fixed PING sensitivity skipped: invalid timestamps')
+            return
+        if any(t.utcoffset() != datetime.timedelta(0) for t in starts):
+            print('fixed PING sensitivity skipped: expected UTC timestamps')
+            return
+        indices = sorted(range(5), key=starts.__getitem__)
+        # 与 record_series 的启动预算一致；不能拼接分散的同版记录当成连续窗口。
+        if ((max(starts) - min(starts)).total_seconds() > 150 or
+                any(float(group[i]['after']['uptime']) > float(group[k]['before']['uptime'])
+                    for i, k in zip(indices, indices[1:]))):
+            print('fixed PING sensitivity skipped: inconsistent process window')
+            return
+        ordered.extend(rows[5*j + i] for i in indices)
+    print('fixed PING ns/op; equal cells; 5 whole processes/group in UTC order; thread primary, wall guard')
+    report_context(groups)
+    if len(groups) == 2:
+        print('base minus new: mean saving, median of 25 process differences (HL), empirical process bootstrap '
+              '2.5/97.5%, omit one or two adjacent per side; conditional sensitivity only, NOT a boot-level CI')
+        if groups[0][0]['before']['release'] == groups[1][0]['before']['release']:
+            print('same release: check repeatability, not an optimization')
+        for cpu in (4, 7):
+            for test in ('user_control', 'gettid', 'futex_wake_empty', 'sleep_500us'):
+                v = [sum(run[cpu, test, r]['thread_ns'] for r in range(1, 12)) for run in ordered]
+                print(f'control cpu{cpu}:{test} thread saving={100*(1-sum(v[5:])/sum(v[:5])):+.3f}% (not subtracted)')
+
+    def emit(label, values, count):
+        a, b = values[:5], values[5:]
+        line = f'PING {metric} {label:16} base={sum(a)/(5*count):.2f}'
+        if b:
+            s = process_sensitivity(a, b, count)
+            line += (f" new={sum(b)/(5*count):.2f} saving={s['delta']:+.2f} HL={s['shift']:+.2f}"
+                     f" band=[{s['band'][0]:+.2f},{s['band'][1]:+.2f}]"
+                     f" single=[{s['single'][0]:+.2f},{s['single'][1]:+.2f}]"
+                     f" adjacent=[{s['adjacent'][0]:+.2f},{s['adjacent'][1]:+.2f}]")
+        print(line, 'runs=', [round(x/count, 2) for x in values])
+
+    for metric in ('thread_ns', 'wall_ns'):
+        totals = [0] * len(ordered)
+        for cpu in (4, 7):
+            empty, full = ([sum(run[cpu, test, r][metric] for r in range(1, 12)) for run in ordered]
+                           for test in tests)
+            both = [x+y for x, y in zip(empty, full)]
+            totals = [x+y for x, y in zip(totals, both)]
+            emit(f'cpu{cpu}:empty', empty, ops)
+            emit(f'cpu{cpu}:4k', full, ops)
+            emit(f'cpu{cpu}:equal', both, 2 * ops)
+            # 每轮两种载荷一样多，累计差等于逐轮作差再求和；不是纯复制成本。
+            emit(f'cpu{cpu}:4k-empty', [y-x for x, y in zip(empty, full)], ops)
+            paired = [paired_cost(run, cpu, tests[1], tests[0], metric) for run in ordered]
+            typical = [statistics.median(paired[i:i+5]) for i in range(0, len(paired), 5)]
+            print(f'paired cpu{cpu} {metric} 4k-empty median of round medians (not savings):',
+                  [round(x, 2) for x in typical])
+        emit('all:equal', totals, 4 * ops)
+
+
 def compare(base, new=None, thp_experiment=False):
     groups = (base,) if new is None else (base, new)
     runs = base + (new or [])
@@ -485,8 +613,6 @@ def compare(base, new=None, thp_experiment=False):
             raise ValueError('mixed kernel releases within group')
         for x in group:
             display_identity(x)
-            if float(x['before']['uptime']) < 300:
-                raise ValueError('exclude early boot runs from steady-state comparison')
             for t in ('before', 'after'):
                 if environment(x[t]) != environment(group[0]['before']):
                     raise ValueError('device, OTA or runtime environment mismatch')
@@ -561,6 +687,8 @@ def compare(base, new=None, thp_experiment=False):
             if mode != 'legacy':
                 scope = 'matched' if len(paths) > 1 else 'all-valid'
                 report_cost(name, scope, batches, len(base), True, costs)
+    if mode == 'fixed' and not thp_experiment:
+        report_fixed_ping(groups, rows)
 
 
 def mad(values):
