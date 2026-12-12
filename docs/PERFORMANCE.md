@@ -89,12 +89,44 @@ Binder 以一次完成并归还缓冲的同步事务为单位。分核、分模�
 - [x] **C1** 从实际编译审计列出定向 C 对象和既有优化，区分未构建、特殊编译、已有实验混入和可做独立对照；对两份历史审计验证，不能执行归档命令。
 
   [只读预筛](../tools/mi17_mlgo.py)：`python3 tools/mi17_mlgo.py "$AUDIT_ZIP"`，也可传 `autofdo-compile-commands.current.tsv`。两版各 3368 条，定向 45 项均有记录。旧版 21 项可作候选、18 项需独立复核，6 项保留特殊策略；组合版其中 10 个普通对象及调度 core、fair、futex waitwake 同时带有 MLGO 和循环对齐，均不能作单变量对照。只有实际参数和编译身份匹配，才进入 C2；命令中有 Profile 不代表目标热块有样本。
-- [ ] **C2** 对 C1 入围对象仅改变寄存器分配，逐对核对真实输入、生成代码、热块 spill/reload 与依赖，标记无变化、候选、取舍或证据不足。复用结果须绑定源码依赖、工具链、Profile、配置及完整命令。
-- [ ] **C3** 首批比较 page_alloc、memory、filemap、memcg、vmstat、SLUB 和 Maple Tree；分别检查快路径、补充/回退、COW 与释放。第二批看 VFS、Unix、epoll、F2FS。无热路径变化不添加特例。
-- [ ] **C4** 调度核心、fair、futex 各自独立筛选，核对跨簇唤醒全链和慢批次；另查 RCU、时钟、锁与统计调用者，不改屏障、同步或 `noinstr` 语义。
-- [ ] **C5** 分别评估失效样本、内联与冷路径外提、循环/函数对齐、CDSort；核实 KCFI 后真实入口、热工作集和特殊段边界。无可信分支数据不做 Propeller 推广。
+- [x] **C2** 对 39 个真实对象逐对只增加 `-mllvm -regalloc-enable-advisor=release`。开、关两侧各用无诊断命令复核，39/39 与各自带记录的对象逐字节一致。按对象内同名函数配对 3,542 项，含拆分冷段的函数字节有 281 项不同，其中 181 项两侧都有正样本；182 项 spill/reload 计数有变，67 项栈大小有变。这些集合可重叠，不表示执行次数。
+- [x] **C3** 已分开比较内存分配、缺页、COW、释放、VFS、Unix、epoll 和 F2FS。只将 SLUB 和 dcache 留作后续单对象候选，须先证实目标负载命中。暂不增加编译特例。
+- [ ] **C4** 调度核心、fair、futex、RCU、时钟、锁与统计的离线筛选已完成。尚需同设备核对跨簇唤醒全链、两端成本和慢批次。不改屏障、同步或 `noinstr` 语义。
+- [ ] **C5** 已分离循环和函数对齐、核查样本缺口与调用图；Binder 的内联和外提见 B3。最终入口、热工作集和特殊段边界仍待独立链接与实机路径核实。无可信分支数据不做 Propeller 推广。
+
+#### 39 个对象如何取舍
+
+以下为编译单元名，省略 `.o`。候选仅表示有值得实测的路径，不能用某个函数的改善抵消同对象其他函数的未知代价。
+
+| 处置 | 对象 |
+| --- | --- |
+| 整个对象不变（4） | `fs/{stat,read_write}`、`kernel/locking/qspinlock`、`lib/percpu_counter` |
+| 有条件候选（2） | `mm/slub`、`fs/dcache` |
+| 有取舍，保留基线（18） | `mm/{page_alloc,memory,filemap,memcontrol}`、`lib/maple_tree`、`fs/namei`、`fs/f2fs/{data,file,segment}`、`kernel/sched/{core,fair,build_utility}`、`kernel/futex/{requeue,pi,syscalls}`、`kernel/rcu/tree`、`kernel/time/hrtimer`、`kernel/locking/rwsem` |
+| 证据不足（15） | `mm/vmstat`、`fs/open`、`net/unix/af_unix`、`fs/{eventpoll,eventfd}`、`fs/f2fs/{namei,dir,node}`、`kernel/futex/{waitwake,core}`、`kernel/rcu/update`、`kernel/time/{sched_clock,timekeeping}`、`kernel/locking/mutex`、`kernel/cgroup/rstat` |
+
+抽查 32 个函数，复编均匹配各自原对象。忽略调试位置编号和元数据地址后，分配前机器指令和块频相同。用分配后的新栈槽访存及相对入口块频复算，吻合 LLVM 函数级 spill/reload 数和成本。下表 `S/R` 是静态溢出/重载次数；估值只合计**同一函数**的两类栈访问，未合并复制代价。紧邻使用指虚拟寄存器改写后同一块的下一条机器指令读取重载寄存器，是依赖线索，不是最终流水线停顿或 Oryon 周期。
+
+| 代表路径 | S/R 基线→实验 | 栈访问估值 | 影响决策的反例或验证条件 |
+| --- | ---: | ---: | --- |
+| `kmem_cache_free_bulk` | 24/79→18/39 | 110.17→89.09 | 紧邻使用 11→6，栈 208→192 B；`___slab_alloc` 也少 9 次重载，但 `__kmalloc_noprof` 函数字节不变。须确认批量释放、慢分配占比，不能拿普通分配代测。 |
+| `d_alloc_parallel` | 7/10→5/9 | 6.00→4.00 | 入口少一次栈写，低频块新增一次紧邻使用；`__d_lookup_rcu` 不变。热缓存 stat 不足以覆盖并发缺失。 |
+| `free_unref_folios` | 28/79→28/54 | 6.69→1.25 | 同对象 `free_pcppages_bulk` 重载 62→47，估值反升 1243→1391，高频循环新增紧邻使用。 |
+| `do_pte_missing` | 33/52→27/50 | 0.0074→接近 0 | 栈 160→176 B；`do_wp_page` 估值降，但 `unmap_page_range` 升 112→135。区分首次写、COW、回收。 |
+| `filemap_get_pages` | 6/13→4/10 | 6.00→3.00 | `filemap_read` 反升 5.89→6.83；`generic_file_read_iter` 重载 9→14。F2FS 的 `f2fs_write_begin` 虽少重载，入口等频块新增紧邻使用。 |
+| `__schedule` | 37/42→57/33 | 3.86→4.08 | 入口等频块新增紧邻使用，`wake_up_q` 栈 208→224 B。`try_to_wake_up` 与 `futex_wake` 字节不变，`futex_wait` 两侧均无溢出、重载。 |
+| `pick_next_task_fair` | 17/17→12/11 | 5.44→3.31 | `sched_balance_rq` 也有改善线索，但 `select_task_rq_fair` 栈 416→432 B，`enqueue_entity` 溢出和重载增加。不与 core 捆绑。 |
+
+#### 复验边界与布局反例
+
+- 绑定 `bafa94c` 的固定 common r21、回移清单及外部组件、r596125 工具链和原始 Profile。实际配置 SHA-256 `3c1d876f35bbb01510c1fa01c35cf809487c38f13b7d00c6b4af9c5366ac00a6`。39 组完整命令、依赖与对象摘要分别记录；核对 1,250 个源树输入和 39 个生成输入。按单元名排序的 `单元名<TAB>基线对象 SHA256<TAB>实验对象 SHA256<LF>` 合并摘要 `5d1be592e5dda986c5913103bb888267da6fa383a505deb1b47e76271d82bcf6`。任何输入变动须重新筛选，不能只按函数名复用。
+- 仅在这批对象内名字唯一的 3,430 项中，983 项与 Profile 顶层同名；`__arm64_sys_close` 有顶层权重却未见本函数正记录，另有 204 项有正记录而无同名顶层项。8 个函数两侧正记录条数不同，分别再编两次仍复现，分配前指令一致；不把记录条数变化解释为命中率变化或直接补映射。
+- 对历史 13 个对象另从基线单测 `-falign-loops=16 -mllvm -max-bytes-for-alignment=8`，可执行段合计多 1,572 B、393 个 NOP。再从基线只测 `-falign-functions=16`，多 232 B、58 个 NOP；不含链接段间填充。1,668 个段名带函数名的入口中，1,155 个仍在段内 `4 mod 16`，包括带 KCFI 前缀的 `futex_wait/wake`。不能用段对齐代替入口对齐。
+- 39 个 C 对象均有 `.llvm.call-graph-profile`，共 6,215 条边；固定 LLD 的帮助标明默认 CDSort，未据此重复加开关。`__schedule` 等共享 `.sched.text`；两份 Binder 对象均无该调用图段，函数集中在普通、hot、unlikely 等段。不能假定链接器能逐函数重排，实际布局以最终 Image 为准。
 
 ### D · 单项放行与回退
+
+**下一轮只测 B3。** A 为当前固定输入关映射，B 仅开九项映射；两版均不加 MLGO 或额外对齐。按 A→B→A 复测，绑定三次启动的内核身份和同一 OTA，末次复用首版 Image。每次按 [fixed → dynamic → diag → peer](BUILDING.md#小米-17-运行时对照) 采集，各五进程。分别对两次 A 比较，不合并。主看同步事务的累计成本，按载荷和核拆开，强对象、跨簇唤醒及 MM 长尾作保护项。若收益不能与两次 A 漂移区分、对端成本缺失或关键尾部退化，保留基线。
 
 - [ ] **D1** 每项先做差异、语法、负例与轻量检查，再经授权走 main 构建，核对实际命令、最终 Image 和同 OTA 模块闭包。绑定提交、输入、产物摘要及独立回退点。
 - [ ] **D2** 获准后按同二进制、控制器、协议和顺序逐模式五次；按 A3 对照，必要时跨启动复核并加入 UI、内存压力保护。未决不启用；组合另验，不沿用单项收益之和。

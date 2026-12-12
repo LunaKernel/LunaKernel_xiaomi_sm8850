@@ -42,6 +42,15 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **Binder 单变量候选。** [固定参数](../.env)中 `RUST_BINDER_REMAP=0` 为基线，不传映射或 remark 参数。经授权的独立实验提交才设为 `1`，以 `RUST_BINDER_REMAP_SHA256` 核对[映射](../patches/rust-binder-autofdo.map)，只给 `rust_binder_main.o` 的 rustc 传参。预检只查当次重编对象；全量[命令审计](../tools/audit_compile_commands.py)另查 Binder 生产与消费阶段、重复应用、参数外溢和 MLGO/对齐混入，结合新建的 `binder-remarks/`、本次 rustc bitcode 和原始 Profile 生成 `binder-autofdo.current.tsv`。九项有一项失效即失败，不自动改名或降级。回退时仅撤销启用提交，复核实际命令无残留。
 
+**C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，实验侧仅追加 `-mllvm -regalloc-enable-advisor=release`；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
+
+```bash
+python3 tools/mi17_mlgo.py "$AUDIT_ZIP"
+python3 tools/mi17_mlgo.py --remarks "$BASE_YAML" "$NEW_YAML"
+```
+
+第二条只读同一单元的两份 LLVM 22 记录，**不会代验输入**。`positive_records` 只计同名正权重 AppliedSamples 条数；没有函数级分配记录时留空，已有记录中未报告的计数项才记零。循环记录不重复相加，`Total*Cost` 不是周期。核实热块时另用 `-mllvm -filter-print-funcs=函数名`，分别用 `-mllvm` 传 `-print-machine-bfi`、`-print-bfi-func-name=函数名`、`-print-before=greedy` 和 `-print-after=virtregrewriter`，复核对象不变再查新增栈槽和依赖。
+
 **离线核对最终布局。** 两份交付件各按 `前缀-delivery.zip` 和同目录的 `前缀-audit.zip` 命名，先独立确认来源。[比较器](../tools/mi17_layout.py)核对交付清单、AK3、Image 和配套审计摘要，解析本项目 4 KiB arm64 Image 的 kallsyms。默认检查 Binder 九项及事务链，另可用 `--symbols` 指定完整名称。
 
 ```bash

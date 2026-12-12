@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""C1 使用与编译审计同形的内存样本，不依赖本地缓存或工具链。"""
+"""使用与编译审计和 LLVM 22 记录同形的内存样本，不依赖本地缓存或工具链。"""
+from contextlib import redirect_stdout
 import csv
 import io
 from pathlib import Path
@@ -38,6 +39,44 @@ def tsv(*rows):
 
 def screen(*rows):
     return {r[1]: dict(zip(mlgo.COLUMNS, r)) for r in mlgo.screen(tsv(*rows))}
+
+
+def record(stage, kind, fn='f', **fields):
+    tag = '!Missed' if stage == 'regalloc' else '!Analysis'
+    args = ''.join(f"  - {k}:    '{v}'\n" for k, v in fields.items())
+    return f'--- {tag}\nPass:  {stage}\nName:  {kind}\nFunction:  {fn}\nArgs:\n{args}...\n'
+
+
+class RemarksTests(unittest.TestCase):
+    stack = record('prologepilog', 'StackSize', NumStackBytes=32)
+    spills = record('regalloc', 'SpillReloadCopies', NumSpills=2, TotalSpillsCost='1.500000e+00',
+                    NumFoldedReloads=3, TotalFoldedReloadsCost='4.000000e-02')
+
+    def test_function_not_loop_and_missing_is_not_zero(self):
+        text = (self.stack + self.spills + self.spills.replace('SpillReloadCopies', 'LoopSpillReloadCopies')
+                + record('prologepilog', 'StackSize', 'leaf', NumStackBytes=0)
+                + record('sample-profile-impl', 'AppliedSamples', NumSamples=0)
+                + record('sample-profile-impl', 'AppliedSamples', NumSamples=50))
+        with redirect_stdout(io.StringIO()) as out:
+            mlgo.compare_remarks(mlgo.remarks(text), mlgo.remarks(text.replace("'32'", "'16'")))
+        fn, leaf = csv.DictReader(io.StringIO(out.getvalue()), delimiter='\t')
+        self.assertEqual((fn['function'], fn['positive_records_base'], fn['stack_B_new']), ('f', '1', '16'))
+        self.assertEqual((fn['NumSpills_base'], fn['TotalSpillsCost_base']), ('2', '1.5'))
+        self.assertEqual((fn['NumReloads_new'], fn['NumFoldedReloads_new']), ('0', '3'))
+        self.assertEqual((leaf['stack_B_base'], leaf['NumSpills_base']), ('0', ''))
+
+    def test_ambiguous_incomplete_or_unpaired_reports(self):
+        sample = self.stack + self.spills
+        for broken in ('', self.stack, self.spills, sample[:-5], sample + self.stack, sample + self.spills,
+                       sample.replace('TotalSpillsCost', 'Other'), sample.replace('NumSpills', 'Name'),
+                       sample.replace('1.500000e+00', 'nan'), sample.replace('1.500000e+00', '1.0e+999'),
+                       sample.replace('!Missed', '!Analysis'), sample.replace('Args:', 'Args2:'),
+                       sample.replace('  - NumSpills:', '- NumSpills:'), sample.replace("'2'", "'2.5'"),
+                       sample.replace('Function:', 'Name:'), sample.replace('NumSpills:', "NumSpills: '1'\n  - NumSpills:")):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                mlgo.remarks(broken)
+        with self.assertRaisesRegex(ValueError, 'function set'):
+            mlgo.compare_remarks(mlgo.remarks(sample), mlgo.remarks(sample.replace('  f\n', '  g\n')))
 
 
 class MLGOTests(unittest.TestCase):

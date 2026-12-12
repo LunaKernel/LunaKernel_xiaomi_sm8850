@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""C1：只读预筛实际 C 编译命令；不执行归档内容，不预测性能。"""
+"""只读预筛 C 编译命令，或逐函数对照一对 LLVM 22 优化记录。不执行归档内容，不预测性能。"""
 import argparse
 from collections import Counter
 import csv
 import io
+import math
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import sys
 import zipfile
@@ -165,11 +167,82 @@ def load(path):
             return screen(stream)
 
 
+# LLVM 22 的函数级记录；Total*Cost 是后端估值，不能当作周期或相加排名。
+COUNTERS = ('Spills', 'Reloads', 'FoldedSpills', 'FoldedReloads', 'VRCopies')
+COSTS = tuple('Total' + c.removeprefix('VR') + 'Cost' for c in COUNTERS)
+REG_FIELDS = tuple('Num' + c for c in COUNTERS) + COSTS
+
+
+def remarks(text):
+    """解析指定三个 pass 的 .opt.yaml 子集；不反序列化任意 YAML。"""
+    stack, regs, samples = {}, {}, Counter()
+    docs = re.split(r'^--- ', text, flags=re.M)
+    if docs[0] or len(docs) == 1:
+        raise ValueError('expected LLVM optimization records')
+    for doc in docs[1:]:
+        fields = re.findall(r'^(Pass|Name|Function):[ \t]+(.*)$', doc, re.M)
+        if ([k for k, _ in fields] != ['Pass', 'Name', 'Function'] or not doc.endswith('...\n')
+                or doc.count('\n...') != 1 or not re.fullmatch(r'[\w.$]+', fields[2][1])):
+            raise ValueError('malformed LLVM record')
+        stage, kind, fn = (v for _, v in fields)
+        tag = '!Missed' if stage == 'regalloc' else '!Analysis'
+        if not doc.startswith(tag + '\n') or doc.count('\nArgs:\n') != 1:
+            raise ValueError('unexpected LLVM record format: ' + fn)
+        if (stage, kind) == ('regalloc', 'LoopSpillReloadCopies'):
+            continue  # 已包含在函数记录里，不能再加一次。
+        values = {}
+        for line in doc[:-4].partition('\nArgs:\n')[2].splitlines():
+            item = re.fullmatch(r'  - (\w+):[ \t]*(.*)', line)
+            if not item:
+                raise ValueError('malformed LLVM argument: ' + fn)
+            key, value = item.groups()
+            if key in ('String', 'Function', 'LineOffset', 'Discriminator'):
+                continue
+            number = r"'[0-9]+(?:\.[0-9]+(?:e[+-]?[0-9]+)?)?'" if key in COSTS else r"'[0-9]+'"
+            if key in values or not re.fullmatch(number, value):
+                raise ValueError(f'invalid {key}: {fn}')
+            values[key] = (float if key in COSTS else int)(value[1:-1])
+        if (stage, kind) == ('sample-profile-impl', 'AppliedSamples') and values.keys() == {'NumSamples'}:
+            samples[fn] += values['NumSamples'] > 0
+        elif (stage, kind) == ('prologepilog', 'StackSize') and values.keys() == {'NumStackBytes'}:
+            if fn in stack:
+                raise ValueError('duplicate StackSize: ' + fn)
+            stack[fn] = values['NumStackBytes']
+        elif (stage, kind) == ('regalloc', 'SpillReloadCopies'):
+            if (fn in regs or not values or values.keys() - set(REG_FIELDS)
+                    or any((n in values) != (c in values) or not math.isfinite(values.get(c, 0))
+                           for n, c in zip(REG_FIELDS, COSTS))):
+                raise ValueError('invalid register allocation record: ' + fn)
+            regs[fn] = tuple(values.get(k, 0) for k in REG_FIELDS)
+        else:
+            raise ValueError(f'unexpected record: {stage}/{kind} {fn}')
+    if not stack or not regs or regs.keys() - stack.keys():
+        raise ValueError('missing stack or register allocation evidence')
+    # 无函数级分配记录不补零；内联后消失的符号不归给其他函数。
+    missing = (None,) * len(REG_FIELDS)
+    return {fn: (samples[fn], size, *regs.get(fn, missing)) for fn, size in stack.items()}
+
+
+def compare_remarks(base, new):
+    if base.keys() != new.keys():
+        raise ValueError('function set changed; check inputs and inlining')
+    writer = csv.writer(sys.stdout, delimiter='\t', lineterminator='\n')
+    writer.writerow(['function', *(f'{key}_{side}' for key in ('positive_records', 'stack_B', *REG_FIELDS)
+                                   for side in ('base', 'new'))])
+    for fn in sorted(base):
+        writer.writerow([fn, *(v for pair in zip(base[fn], new[fn]) for v in pair)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('audit', type=Path, help='audit ZIP or ' + REPORT)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('audit', nargs='?', type=Path, help='audit ZIP or ' + REPORT)
+    group.add_argument('--remarks', nargs=2, type=Path, metavar=('BASE', 'NEW'),
+                       help='同一已核对输入的两个 .opt.yaml；只列观测值，不替代输入核验')
     args = parser.parse_args()
     try:
+        if args.remarks:
+            return compare_remarks(*(remarks(p.read_text(encoding='utf-8')) for p in args.remarks))
         results = load(args.audit)
     except (OSError, ValueError, zipfile.BadZipFile, csv.Error) as exc:
         parser.error(str(exc))
