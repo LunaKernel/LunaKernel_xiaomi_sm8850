@@ -48,7 +48,7 @@ Luna Kernel 是为小米 17（`pudding`）HyperOS 4 / Android 17 打造的 4 KiB
 
 - [项目协作约束](docs/PROJECT_RULES.md)
 - [CI 构建、输入与验证方法](docs/BUILDING.md)
-- [运行时优化：累计成本、热冷路径取舍与任务清单](docs/PERFORMANCE.md)
+- [运行时优化：滚动基线、离线分析与增量验证](docs/PERFORMANCE.md)
 - [验证记录](docs/VALIDATION.md)
 - [贡献与回移维护](docs/CONTRIBUTING.md)
 - [安全问题](docs/SECURITY.md)
