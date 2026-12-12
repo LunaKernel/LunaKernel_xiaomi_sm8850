@@ -54,6 +54,39 @@ def llvm_arguments(args, tool):
     return result
 
 
+BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
+BINDER_MAP = pathlib.Path(__file__).resolve().parents[1] / 'patches/rust-binder-autofdo.map'
+
+
+def audit_binder(root, toolchain, audit_dir):
+    # Check the producer, not the final object: inlining can remove callees.
+    ir = subprocess.check_output([str(pathlib.Path(toolchain) / 'bin/llvm-dis'),
+                                  str(root / 'drivers/android/binder/rust_binder_main.bc'),
+                                  '-o', '-'], text=True)
+    counts = dict(re.findall(r'^!(\d+) = !\{!"function_entry_count", i64 (-?\d+)', ir, re.M))
+    functions = dict(re.findall(r'^define .*?@(_R\w+)\(.*?!prof !(\d+)', ir, re.M))
+    applied = collections.Counter()
+    for path in (audit_dir / 'binder-remarks').glob('*.opt.yaml'):
+        for record in path.read_text().split('--- !Analysis'):
+            if (re.search(r'^Pass:\s+sample-profile-impl$', record, re.M)
+                    and re.search(r'^Name:\s+AppliedSamples$', record, re.M)):
+                match = re.search(r'^Function:\s+(_R\w+)$', record, re.M)
+                if match:
+                    applied[match[1]] += 1
+    write_matched = False
+    with (audit_dir / 'binder-autofdo.current.tsv').open('w') as stream:
+        writer = csv.writer(stream, delimiter='\t', lineterminator='\n')
+        writer.writerow(['symbol', 'applied_remarks', 'entry_count'])
+        for line in BINDER_MAP.read_text().splitlines():
+            symbol = line.split()[2].lstrip('0123456789')
+            entry = counts.get(functions.get(symbol), '-')
+            writer.writerow([symbol, applied[symbol], entry])
+            if symbol.endswith('6Thread5write'):
+                write_matched = applied[symbol] > 0 and entry.isdecimal() and int(entry) > 0
+    if not write_matched:
+        raise SystemExit('Rust Binder Thread::write missing applied samples or entry weight')
+
+
 def audit_bitcode(root, toolchain, tune, report):
     rows = []
     for relative in ('rust/helpers/helpers.bc', 'rust/kernel.bc', 'rust/kernel.m.bc'):
@@ -119,7 +152,7 @@ def main():
     if scope:
         paths = {root / path for path, _ in required}
     else:
-        required.add((early_c, 'clang-c'))
+        required.update({(early_c, 'clang-c'), (BINDER_CMD, 'rustc'), (BINDER_CMD, 'clang-bitcode')})
         paths = root.rglob('.*.cmd')
     for path in sorted(paths):
         relative = path.relative_to(root).as_posix()
@@ -151,6 +184,13 @@ def main():
                 model = last(args, '-Ztune-cpu=' if tool == 'rustc' else '-mtune=')
                 sample = last(args, '-Zprofile-sample-use=' if tool == 'rustc' else '-fprofile-sample-use=')
                 llvm = llvm_arguments(args, tool)
+                remaps = [flag for flag in llvm if flag.lstrip('-').partition('=')[0]
+                          == 'sample-profile-remapping-file']
+                binder = relative == BINDER_CMD and kind == 'rustc' and arm64
+                if remaps != (['-sample-profile-remapping-file=' + BINDER_MAP.as_posix()] if binder else []):
+                    issues.append(relative + ': missing or misplaced Binder sample remapping')
+                if kind == 'clang-bitcode' and sample:
+                    issues.append(relative + ': duplicate AutoFDO on linked bitcode')
                 layout = [last(llvm, prefix) for prefix in
                           ('-enable-ext-tsp-block-placement=', '-ext-tsp-apply-without-profile=')]
                 autofdo = next((arg for arg in reversed(llvm) if arg.lstrip('-').partition('=')[0]
@@ -225,6 +265,8 @@ def main():
         print(kind, target, count)
     if issues:
         raise SystemExit('\n'.join(issues))
+    if not scope:
+        audit_binder(root, toolchain, pathlib.Path(report).parent)
     audit_bitcode(root, toolchain, tune,
                   pathlib.Path(report).with_name('llvm-target-attributes.current.tsv'))
 

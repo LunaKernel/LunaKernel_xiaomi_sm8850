@@ -1725,7 +1725,14 @@ AUDIT_DRIFT_COUNT=0
 } > "${AUDIT_REPORT}"
 
 verify_autofdo_profile
-MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}")
+BINDER_REMAP="${HOST_WORKSPACE_DIR}/patches/rust-binder-autofdo.map"
+[ -f "${BINDER_REMAP}" ] && [ ! -L "${BINDER_REMAP}" ] && \
+    [ "$(sha256_file "${BINDER_REMAP}")" = "${RUST_BINDER_REMAP_SHA256:?缺少 Binder 符号映射 pin}" ] || \
+    die "Binder AutoFDO 符号映射校验失败"
+# 每次构建单独记录命中，避免复用旧输出目录中的优化记录。
+mkdir "${AUDIT_DIR}/binder-remarks"
+MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}"
+    RUSTFLAGS_rust_binder_main.o="-Cllvm-args=-sample-profile-remapping-file=${BINDER_REMAP} -Cremark=sample-profile-impl -Zremark-dir=${AUDIT_DIR}/binder-remarks")
 
 log_step "生成 Android 16 GKI ${COMMON_VERSION} 配置"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" gki_defconfig

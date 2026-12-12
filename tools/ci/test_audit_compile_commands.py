@@ -31,6 +31,9 @@ class EarlyAlignmentTests(unittest.TestCase):
             self.save(name, self.clang + ' -fprofile-sample-use=prof src.c')
         self.save('rust/.kernel.o.cmd', rust + ' src.rs; ' + self.clang + ' src.bc')
         self.save('rust/.core.o.cmd', rust + ' -Zthreads=8 src.rs')
+        self.remap = ' -Cllvm-args=-sample-profile-remapping-file=' + audit.BINDER_MAP.as_posix()
+        self.binder = rust + self.remap + ' src.rs; ' + self.clang + ' src.bc'
+        self.save(audit.BINDER_CMD, self.binder)
         self.argv = ['audit', str(self.root), 'prof', 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
 
@@ -41,8 +44,32 @@ class EarlyAlignmentTests(unittest.TestCase):
 
     def run_audit(self, *flags):
         with mock.patch.object(sys, 'argv', [*self.argv, *flags]), mock.patch.object(audit, 'audit_bitcode'), \
-                contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(audit, 'audit_binder'), contextlib.redirect_stdout(io.StringIO()):
             audit.main()
+
+    def test_binder_remap_is_producer_only(self):
+        self.save(self.record, self.clang + f' -mstrict-align -o {self.unit}.o {self.unit}.c')
+        self.run_audit()
+        for cmd in (self.binder.replace(self.remap, ''), self.binder + self.remap.replace('-Cllvm-args', '-mllvm'),
+                    self.binder + ' -fprofile-sample-use=prof'):
+            self.save(audit.BINDER_CMD, cmd)
+            with self.assertRaisesRegex(SystemExit, 'Binder sample remapping|duplicate AutoFDO'):
+                self.run_audit()
+
+    def test_binder_requires_both_remark_and_weight(self):
+        symbol = audit.BINDER_MAP.read_text().split()[2].lstrip('0123456789')
+        remarks = self.root / 'binder-remarks'
+        remarks.mkdir()
+        record = f'--- !Analysis\nPass: sample-profile-impl\nName: AppliedSamples\nFunction: {symbol}\n'
+        ir = f'define void @{symbol}() !prof !1 {{\n!1 = !{{!"function_entry_count", i64 79}}'
+        for text, code in [('', ir), (record, ir.replace('i64 79', 'i64 -1')), (record, ir)]:
+            (remarks / 'test.opt.yaml').write_text(text)
+            with mock.patch.object(audit.subprocess, 'check_output', return_value=code):
+                if text and code == ir:
+                    audit.audit_binder(self.root, 'toolchain', self.root)
+                else:
+                    with self.assertRaisesRegex(SystemExit, 'Thread::write'):
+                        audit.audit_binder(self.root, 'toolchain', self.root)
 
     def test_only_final_requires_real_strict_aligned_early_c_producer(self):
         self.run_audit('--preflight')
