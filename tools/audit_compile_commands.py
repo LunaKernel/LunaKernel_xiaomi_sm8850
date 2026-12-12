@@ -122,8 +122,10 @@ def audit_bitcode(root, toolchain, tune, report):
 
 def main():
     (root, profile, c_arch, tune, rust_features, report,
-     toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
-    scope = sys.argv[11:]
+     toolchain, layout_flags, core_threads, autofdo_flags, hot_objects) = sys.argv[1:12]
+    scope = sys.argv[12:]
+    hot_commands = {str(path.parent / ('.' + path.name + '.cmd'))
+                    for path in map(pathlib.PurePosixPath, hot_objects.split())}
     if scope not in ([], ['--preflight']):
         raise SystemExit('unexpected compiler audit scope')
     root = pathlib.Path(root)
@@ -153,6 +155,7 @@ def main():
         paths = {root / path for path, _ in required}
     else:
         required.update({(early_c, 'clang-c'), (BINDER_CMD, 'rustc'), (BINDER_CMD, 'clang-bitcode')})
+        required.update((path, 'clang-c') for path in hot_commands)
         paths = root.rglob('.*.cmd')
     for path in sorted(paths):
         relative = path.relative_to(root).as_posix()
@@ -184,6 +187,13 @@ def main():
                 model = last(args, '-Ztune-cpu=' if tool == 'rustc' else '-mtune=')
                 sample = last(args, '-Zprofile-sample-use=' if tool == 'rustc' else '-fprofile-sample-use=')
                 llvm = llvm_arguments(args, tool)
+                hot = arm64 and kind == 'clang-c' and relative in hot_commands
+                advisor = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
+                           ('regalloc-enable-advisor', 'max-bytes-for-alignment')]
+                loops = [flag for flag in args if flag.startswith(('-falign-loops', '-fno-align-loops'))]
+                if (advisor != (['-regalloc-enable-advisor=release', '-max-bytes-for-alignment=8'] if hot else [])
+                        or loops != (['-falign-loops=16'] if hot else [])):
+                    issues.append(relative + ': missing or misplaced SM8850 hot C flags')
                 remaps = [flag for flag in llvm if flag.lstrip('-').partition('=')[0]
                           == 'sample-profile-remapping-file']
                 binder = relative == BINDER_CMD and kind == 'rustc' and arm64

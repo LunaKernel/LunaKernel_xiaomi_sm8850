@@ -26,8 +26,9 @@ class EarlyAlignmentTests(unittest.TestCase):
         rust = ("rustc --target=aarch64-unknown-none-softfloat -Ctarget-cpu=generic "
                 "-Ztune-cpu=tune -Ctarget-feature=-neon -Ccodegen-units=1 -Zprofile-sample-use=prof "
                 f"'-Cllvm-args={llvm}'")
-        for name in ('kernel/sched/.fair.o.cmd', 'mm/.filemap.o.cmd', 'fs/f2fs/.node.o.cmd',
-                     'rust/helpers/.helpers.bc.cmd'):
+        self.hot = ' -mllvm -regalloc-enable-advisor=release -falign-loops=16 -mllvm -max-bytes-for-alignment=8'
+        self.save('kernel/sched/.fair.o.cmd', self.clang + self.hot + ' -fprofile-sample-use=prof src.c')
+        for name in ('mm/.filemap.o.cmd', 'fs/f2fs/.node.o.cmd', 'rust/helpers/.helpers.bc.cmd'):
             self.save(name, self.clang + ' -fprofile-sample-use=prof src.c')
         self.save('rust/.kernel.o.cmd', rust + ' src.rs; ' + self.clang + ' src.bc')
         self.save('rust/.core.o.cmd', rust + ' -Zthreads=8 src.rs')
@@ -35,7 +36,7 @@ class EarlyAlignmentTests(unittest.TestCase):
         self.binder = rust + self.remap + ' src.rs; ' + self.clang + ' src.bc'
         self.save(audit.BINDER_CMD, self.binder)
         self.argv = ['audit', str(self.root), 'prof', 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
-                     'toolchain', layout, '8', autofdo]
+                     'toolchain', layout, '8', autofdo, 'kernel/sched/fair.o']
 
     def save(self, name, cmd):
         path = self.root / name
@@ -46,6 +47,17 @@ class EarlyAlignmentTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', [*self.argv, *flags]), mock.patch.object(audit, 'audit_bitcode'), \
                 mock.patch.object(audit, 'audit_binder'), contextlib.redirect_stdout(io.StringIO()):
             audit.main()
+
+    def test_hot_c_flags_are_exact_and_object_scoped(self):
+        self.run_audit('--preflight')
+        for flags in ('', self.hot.replace('release', 'default'), self.hot + ' -fno-align-loops',
+                      self.hot.replace('alignment=8', 'alignment=16')):
+            self.save('kernel/sched/.fair.o.cmd', self.clang + flags + ' -fprofile-sample-use=prof src.c')
+            with self.assertRaisesRegex(SystemExit, 'fair.o.cmd: missing or misplaced SM8850'):
+                self.run_audit('--preflight')
+        self.save('mm/.filemap.o.cmd', self.clang + self.hot + ' -fprofile-sample-use=prof src.c')
+        with self.assertRaisesRegex(SystemExit, 'filemap.o.cmd: missing or misplaced SM8850'):
+            self.run_audit('--preflight')
 
     def test_binder_remap_is_producer_only(self):
         self.save(self.record, self.clang + f' -mstrict-align -o {self.unit}.o {self.unit}.c')
