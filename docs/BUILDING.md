@@ -48,6 +48,10 @@ zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread 
   tools/mi17_bench.c -o work/tools/luna-mi17-bench-v2
 python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode fixed
 python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode dynamic
+# 独立诊断，不能覆盖 v2；两版均按 fixed → dynamic → diag 顺序采集
+zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
+  -DMI17_DIAGNOSTICS tools/mi17_bench.c -o work/tools/luna-mi17-diag-v1
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode diag
 # UI 须另获准强停系统设置、回桌面和滑动
 python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode ui
 # 每个数组只含同一种模式本次整组的原始记录，不能择优删样
@@ -56,9 +60,13 @@ python3 tools/mi17_bench.py --compare "${BASE[@]}" --new "${NEW[@]}"
 python3 tools/mi17_bench.py --compare "$UI_BASE" --new "$UI_NEW"
 ```
 
-**隔离与恢复。** 每次微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，校验 SHA-256 后 `chmod 700`，执行完复核再删除。`su` 读环境；仅 `fixed` 另用 [控制器](../tools/mi17_control.sh) 核对暂停的子进程，对其 `renice -n -10`，把 policy0/6 的上下限临时收窄到 2496000/2880000 kHz，不提高原上限。设备端在退出、异常和 HUP/INT/TERM 时恢复并回读两簇原始 min/max，宿主复核前后快照。控制器本身遭 SIGKILL 等情形无法靠 trap 保证恢复，断连须先核实原值，异常立即停止，不盲目重试。`dynamic` 保持 WALT 和 nice 0，保留变频批次，不能解释为同频收益。两者都为普通调度，绑 CPU4/7；同簇对端 5/6，跨簇 7/4。亲和性和优先级随进程退出，不改 governor、温控、THP、ZRAM 配置或清缓存。
+**隔离与恢复。** 每次微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，校验 SHA-256 后 `chmod 700`，执行完复核再删除。`su` 读环境；`fixed` 和 `diag` 另用 [控制器](../tools/mi17_control.sh) 核对暂停的子进程，对其 `renice -n -10`，把 policy0/6 的上下限临时收窄到 2496000/2880000 kHz，不提高原上限。设备端在退出、异常和 HUP/INT/TERM 时恢复并回读两簇原始 min/max，宿主复核前后快照。控制器本身遭 SIGKILL 等情形无法靠 trap 保证恢复，断连须先核实原值，异常立即停止，不盲目重试。`dynamic` 保持 WALT 和 nice 0，保留变频批次，不能解释为同频收益。两者都为普通调度，绑 CPU4/7；同簇对端 5/6，跨簇 7/4。亲和性和优先级随进程退出，不改 governor、温控、THP、ZRAM 配置或清缓存。
 
 **负载与边界。** [主程序](../tools/mi17_bench.c)和[内存、文件负载](../tools/mi17_memory.h)定频共 48 项，动态复测其中 12 项。覆盖用户循环、系统调用、路径深浅和 4/16/64 KiB 热读、EROFS 热映射、VMA 拆并、匿名缺页与单独首次写/释放、COW、依赖读、Unix/pipe、epoll、空唤醒、同/跨簇 futex、短休眠后突发、500 μs 定时等待、Binder VERSION 与 0/4 KiB 同步 PING。PING 包含服务端，不能只归因于驱动或调用核。`MADV_HUGEPAGE` 是建议，不证明 mTHP 已分配。只对自身 256 KiB 可压缩页做 `MADV_PAGEOUT`，仅全 64 页实际非驻留的批次可用；不能代表持续内存压力。F2FS 仅匿名 `O_TMPFILE|O_EXCL` 缓存覆盖、随机读和单独 `fdatasync`，每进程 3296 KiB 逻辑写入，退出即回收；不支持时跳过，不当作闪存吞吐。
+
+**独立诊断。** [diag](../tools/mi17_diag.h) 单独编译、按摘要互斥复用上述临时路径和定频控制器，不改变 v2 两组。每核每轮 42 格，固定种子打乱顺序，两版逐格核对。准备后先静置 12 ms，再单独施加约 2 ms 的空等、纯计算或 16 MiB 工作集流读，或匿名 4 KiB 覆写、同量覆写加 `fdatasync`、按同核最近一次同步耗时空等（初值 1 ms，上限 5 ms）。每格只测一项：stat、64 KiB 私有文件 COW、64 KiB mprotect、4 MiB 链的 4096 步依赖读、24 B 普通/强对象同步 PING。另对两种写入在 5/20/100 ms 后测 stat。记录实测前序耗时和间隔；每进程含初填逻辑写入 1856 KiB，要求匿名 F2FS 可用。不测 PMU。静置不保证硬件复位，观察到的差异不能直接指认 DDR/LLCC 或编译选项。
+
+对象 PING 在同一 context manager、等长数据下增加一个本地强对象和偏移表，不注册服务。校验回复、归还缓冲区并处理引用通知；`ref_acks` 只计实际发出的 `BC_INCREFS_DONE` / `BC_ACQUIRE_DONE`，可为零。对象不受支持时停止该组，不用普通 PING 补位。对象减普通、同步减覆写在同核同轮内作差（COW 要求两边均为 16 次缺页/操作），每进程至少 5 对才报中位数；**配对差单位为 ns/op，正值表示左项更慢**。它包含服务端及调度，并非 Rust Binder 独占耗时。单项跨内核对比仍用下述口径。
 
 **证据。** 默认每组 5 次独立启动（`--runs` 3–9），微基准每进程 40 秒闹钟，组内 150 秒后不再起新进程。每核交替跑 12 轮，丢弃第 0 轮，按每次至少 5 个可比批次先取中位数，再对独立运行等权取中位数和 MAD。记录 wall/thread、缺页、切换、频率、批均值 P90；Binder PING、双线程 futex 和定时等待另计批内逐请求 P95/P99（包含计时开销，定时等待含请求的 500 μs）。PMU cycles/instructions 仅调用线程，不可用记录 errno/空值。`evidence/device/` 保留原始批次、前后状态与不完整记录，不提交。比较拒绝混用模式、内核组内身份变化、重复或残缺记录、环境漂移、温差超过 3 °C；定频另验两簇驻留增量、零切换、实际频点及批次端点。缺页路径默认匹配实际 `minflt/n`；仅在有意测试 THP 策略时显式加 `--thp-experiment`，展示策略差别，计入所有命中/回退成本。正差值指耗时下降；对照项漂移、样本不足或差值落在噪声内不下结论。
 

@@ -31,9 +31,16 @@ FIXED = TESTS + ('pread_16k clock_syscall sleep_500us vma_split_merge '
                  'fault_4k_default fault_16k_default fault_32k_default fault_64k_default touch_4k '
                  'touch_64k touch_256k touch_256k_aligned_default touch_256k_aligned_huge release_256k '
                  'mprotect_64k touch_cow_64k chase_4m f2fs_pwrite_4k f2fs_fdatasync f2fs_rand_4k').split()
-SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC}
+LOADS = ('idle', 'cpu', 'stream', 'write', 'sync', 'wait')
+PROBES = dict(stat=512, touch_cow_64k=48, mprotect_64k=384, chase_4m=4096, binder_plain=128, binder_object=128)
+DIAG = {f'{probe}_{load}': n for probe, n in PROBES.items() for load in LOADS}
+DIAG.update({f'stat_{load}_{delay}ms': PROBES['stat'] for delay in (5, 20, 100) for load in ('write', 'sync')})
+SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG)}
+CLAMPED = ('fixed', 'diag')
 SWAP = ('pageout_256k', 'refault_256k')
-TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us')
+TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
+    t for t in DIAG if t.startswith('binder_'))
+DIAG_BINARY = BINARY.with_name('luna-mi17-diag-v1')
 # No serial, app names, process lists or full command line in the evidence.
 PROBE = '''
 set -e
@@ -71,8 +78,35 @@ done
 BATTERY = '/sys/class/power_supply/battery/'
 
 
+def diag_order():
+    # 复现设备端独立的轮换，不能让调序或重复行悄悄通过矩阵校验。
+    seed = 17
+    for r in range(12):
+        for side in range(2):
+            cpu = 7 if (r + side) % 2 else 4
+            cells = list(DIAG)
+            for i in range(len(cells) - 1, 0, -1):
+                seed = (seed * 1664525 + 1013904223) & 0xffffffff
+                j = seed * (i + 1) >> 32
+                cells[i], cells[j] = cells[j], cells[i]
+            for slot, test in enumerate(cells):
+                yield (cpu, test, r), slot
+
+
+def validate_diag(key, row, expected):
+    _, test, _ = key
+    if (key, row['slot']) != expected or row['n'] != DIAG[test] or not row['load_ns']:
+        raise ValueError(f'diagnostic protocol mismatch: {key}')
+    delay = re.search(r'_(\d+)ms$', test)
+    if delay and row['gap_ns'] < int(delay[1]) * 1000000:
+        raise ValueError('short stimulus delay')
+    if row['ref_acks'] and not test.startswith('binder_object_'):
+        raise ValueError('object notifications outside object probe')
+
+
 def parse(raw, mode='legacy'):
     samples = {}
+    order = diag_order()
     for row in csv.DictReader(io.StringIO(raw)):
         key = (int(row['cpu']), row['test'], int(row['round']))
         if key in samples:
@@ -87,12 +121,14 @@ def parse(raw, mode='legacy'):
                 raise ValueError('mandatory test skipped')
             if not values['khz_before'] or not values['khz_after']:
                 raise ValueError('missing frequency')
-            if values['nice'] != (-10 if mode == 'fixed' else 0):
+            if values['nice'] != (-10 if mode in CLAMPED else 0):
                 raise ValueError('priority changed')
-            if mode == 'fixed' and not (values['khz_before'] == values['khz_after'] == CLOCKS[0 if key[0] == 4 else 6]):
+            if mode in CLAMPED and not (values['khz_before'] == values['khz_after'] == CLOCKS[0 if key[0] == 4 else 6]):
                 raise ValueError(f'frequency drift: {key}')
             if key[1] in TAIL and not 0 < values['p95_ns'] <= values['p99_ns']:
                 raise ValueError('missing request latency')
+            if mode == 'diag':
+                validate_diag(key, values, next(order, None))
         samples[key] = values
     if set(samples) != {(c, t, r) for c in (4, 7) for t in SUITES[mode] for r in range(12)}:
         raise ValueError('incomplete or unknown benchmark run')
@@ -122,11 +158,15 @@ def summary(raw, mode='legacy'):
             result[f'{cpu}:{test}'] = dict(ns=m, valid=len(batches), p90_ns=sorted(wall)[(9 * len(wall)-1)//10],
                 mad_pct=100 * statistics.median(abs(x - m) for x in wall) / m,
                 thread_ns=statistics.median(series('thread_ns')),
-                cycles=statistics.median(series('cycles')) or None,
+                cycles=None if mode == 'diag' else statistics.median(series('cycles')) or None,
                 minflt=statistics.median(series('minflt')))
             if mode != 'legacy':
                 values = result[f'{cpu}:{test}']
-                values.update(instructions=statistics.median(series('instructions')) or None,
+                if mode == 'diag':
+                    values.update(load_ns=statistics.median(b['load_ns'] for b in batches),
+                                  gap_ns=statistics.median(b['gap_ns'] for b in batches),
+                                  ref_acks=sum(b['ref_acks'] for b in batches))
+                values.update(instructions=None if mode == 'diag' else statistics.median(series('instructions')) or None,
                               majflt=statistics.median(series('majflt')),
                               preempted=sum(b['involuntary'] > 0 for b in batches))
                 if test in TAIL:
@@ -211,16 +251,21 @@ def validate_control(meta):
             raise ValueError(f'policy{p} did not stay at {target} kHz')
 
 
+def binary(mode):
+    # 两种定频程序共用控制器已限定的临时路径，互斥上传，不改原 v2 产物。
+    return DIAG_BINARY if mode == 'diag' else BINARY
+
+
 def execute(adb, mode, before, sha):
     adb('shell', f'test ! -e {REMOTE} && test ! -L {REMOTE}')
-    adb('push', str(BINARY), REMOTE)
+    adb('push', str(binary(mode)), REMOTE)
     def verify():
         if adb('shell', f'test -f {REMOTE} && test ! -L {REMOTE} && sha256sum {REMOTE}').split()[0] != sha:
             raise ValueError('unexpected remote file; refusing execution or removal')
     try:
         verify()
         adb('shell', f'chmod 700 {REMOTE}')
-        if mode == 'fixed':
+        if mode in CLAMPED:
             return adb('shell', '-T', 'sh -s', script=fixed_script(before), timeout=60)
         return adb('shell', f'timeout -k 2 45 {REMOTE} dynamic', timeout=55)
     finally:
@@ -230,7 +275,7 @@ def execute(adb, mode, before, sha):
 
 def record(args, first=None):
     adb = connection(args)
-    sha = hashlib.sha256(BINARY.read_bytes()).hexdigest()
+    sha = hashlib.sha256(binary(args.mode).read_bytes()).hexdigest()
     start = datetime.datetime.now(datetime.timezone.utc)
     before = snapshot(adb)
     print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
@@ -240,7 +285,7 @@ def record(args, first=None):
     if first and (sha != first['binary_sha256'] or before['version'] != first['before']['version']
                   or environment(before) != environment(first['before'])):
         raise ValueError('series interrupted: binary, kernel or environment changed')
-    if args.mode == 'fixed':
+    if args.mode in CLAMPED:
         fixed_script(before)  # 上传前排除不可用频点
     data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, mode=args.mode, complete=False,
                 controller_sha256=hashlib.sha256(CONTROL.read_bytes()).hexdigest())
@@ -261,7 +306,7 @@ def record(args, first=None):
             ready(after)
             if before['version'] != after['version'] or float(after['uptime']) <= float(before['uptime']):
                 raise ValueError('kernel changed during recording')
-            if args.mode == 'fixed':
+            if args.mode in CLAMPED:
                 validate_control(data['control'])
             data['summary'] = summary(data['csv'], args.mode)
             data['complete'] = True
@@ -314,6 +359,33 @@ def show_fault_paths(rows, cpu, test, mode, split):
         print(f'  {clock} faults/op={faults:g}, diagnostic ns/op only; base={medians[:split]} new={medians[split:]}')
 
 
+def paired_cost(rows, cpu, left, right, metric):
+    # 先按同核、同轮作差，再在进程内取中位数；不能把 55 个批次当 55 次独立运行。
+    costs = []
+    for r in range(1, 12):
+        a, b = rows[cpu, left, r], rows[cpu, right, r]
+        if left.startswith('touch_') and (a['minflt'] != a['n'] * 16 or b['minflt'] != b['n'] * 16):
+            continue
+        costs.append(a[metric] / a['n'] - b[metric] / b['n'])
+    return statistics.median(costs) if len(costs) >= 5 else None
+
+
+def report_diag(rows, split):
+    pairs = [(p + '_sync', p + '_write') for p in PROBES]
+    pairs.extend((f'stat_sync_{d}ms', f'stat_write_{d}ms') for d in (5, 20, 100))
+    pairs.extend((f'binder_object_{l}', f'binder_plain_{l}') for l in LOADS)
+    print('paired within run: left minus right in ns/op (+ = slower left); not a kernel delta')
+    for cpu in (4, 7):
+        acks = [sum(v['ref_acks'] for (c, t, r), v in run.items() if c == cpu and r and
+                    t.startswith('binder_object_')) for run in rows]
+        print(f'{cpu}:object ref acknowledgements per run: {acks}')
+        for left, right in pairs:
+            for metric in ('wall_ns', 'thread_ns'):
+                costs = [paired_cost(run, cpu, left, right, metric) for run in rows]
+                values = [None if v is None else round(v, 2) for v in costs]
+                print(f'{cpu}:{left} - {right} {metric}: base={values[:split]} new={values[split:]}')
+
+
 def compare(base, new=None, thp_experiment=False):
     groups = (base,) if new is None else (base, new)
     runs = base + (new or [])
@@ -342,7 +414,7 @@ def compare(base, new=None, thp_experiment=False):
             if mode != 'legacy':
                 if not x['complete'] or float(x['after']['uptime']) <= float(x['before']['uptime']):
                     raise ValueError('incomplete run')
-                if mode == 'fixed':
+                if mode in CLAMPED:
                     validate_control(x['control'])
     if mode != 'legacy':
         if len({x['csv'] for x in runs}) != len(runs):
@@ -356,6 +428,8 @@ def compare(base, new=None, thp_experiment=False):
     if thp_experiment:
         print('THP policy experiment, inclusive fault paths:', sorted(diff))
     rows = [parse(x['csv'], mode) for x in runs]
+    if mode == 'diag':
+        report_diag(rows, len(base))
     print(mode, 'ns/op; MAD% across independent runs; positive delta = lower latency')
     for cpu in (4, 7):
         for test in SUITES[mode]:
@@ -424,13 +498,13 @@ if __name__ == '__main__':
     parser.add_argument('--new', type=pathlib.Path, nargs='+', metavar='NEW')
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
-    parser.add_argument('--mode', choices=('fixed', 'dynamic', 'ui'),
-                        help='fixed temporarily clamps both clusters; ui force-stops Settings and sends Home/swipe')
+    parser.add_argument('--mode', choices=('fixed', 'dynamic', 'diag', 'ui'),
+                        help='fixed and diag temporarily clamp both clusters; ui force-stops Settings and sends Home/swipe')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
     args = parser.parse_args()
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
-            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|ui')
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|ui')
         if args.mode == 'ui':
             import mi17_ui
             def ui_snapshot(adb):

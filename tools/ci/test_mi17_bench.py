@@ -95,6 +95,40 @@ class ControlledTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.parse(bad, 'fixed')
 
+    def test_isolated_diag_protocol_and_controls(self):
+        self.assertEqual((len(bench.FIXED), len(bench.DYNAMIC), len(bench.DIAG)), (48, 12, 42))
+        self.assertNotEqual(bench.binary('diag'), bench.binary('fixed'))
+        self.assertEqual(bench.binary('fixed'), bench.binary('dynamic'))
+        src = (bench.ROOT / 'tools/mi17_diag.h').read_text(encoding='utf-8')
+        lines = [re.search(r'puts\("(round,cpu,.*?)"\);', src)[1]]
+        for (cpu, t, r), slot in bench.diag_order():
+            n = bench.DIAG[t]
+            khz = 2496000 if cpu == 4 else 2880000
+            wall = n * (110 if t.endswith('_sync') and r else 100)
+            faults = n * 16 if t.startswith('touch_') else 0
+            ack = 2 if t.startswith('binder_object_') else 0
+            lines.append(f'{r},{cpu},{t},{n},{wall},200,{khz},{khz},{faults},0,0,0,-10,100,150,1,'
+                         f'{slot},2000000,100001000,{ack}')
+        raw = '\n'.join(lines)
+        self.assertTrue(lines[1].startswith('0,4,stat_write_5ms,'))
+        stats = bench.summary(raw, 'diag')
+        self.assertEqual(stats['4:binder_object_cpu']['ref_acks'], 22)
+        self.assertEqual(stats['7:binder_plain_idle']['p99_ns'], 150)
+        self.assertIsNone(stats['7:stat_cpu']['cycles'])
+        samples = bench.parse(raw, 'diag')
+        pair = ('touch_cow_64k_sync', 'touch_cow_64k_write', 'wall_ns')
+        self.assertEqual(bench.paired_cost(samples, 4, *pair), 10)
+        for r in range(1, 8):
+            samples[4, pair[0], r]['minflt'] = 1
+        self.assertIsNone(bench.paired_cost(samples, 4, *pair))
+        for bad in ('\n'.join([lines[0], lines[2], lines[1], *lines[3:]]), raw.replace('100001000', '1', 1),
+                    raw.replace('100001000,0', '100001000,2', 1), raw.replace('2496000', '500000', 1),
+                    raw.replace(',-10,', ',0,', 1), raw.replace('stat_write_5ms,512', 'stat_write_5ms,1', 1)):
+            with self.assertRaises(ValueError):
+                bench.parse(bad, 'diag')
+        with self.assertRaises(ValueError):
+            bench.parse(raw, 'fixed')
+
     def test_series_rejects_mixed_and_duplicate_data(self):
         runs = [dict(start_utc=str(i), binary_sha256='abc', controller_sha256='xyz', mode='dynamic',
                      before=self.info, after=dict(self.info, uptime='370'), csv=self.csv('dynamic', i),

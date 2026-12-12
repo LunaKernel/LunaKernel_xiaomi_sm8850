@@ -351,6 +351,12 @@ int main(int argc, char **argv)
     CHECK(!pipe(pipes));
     open_counters();
     if (fixed) extra_init();
+#ifdef MI17_DIAGNOSTICS
+    // 单独编译和采集；保持原 v2 的代码、行号（CHECK）及测量顺序不变。
+    int diagnostics(void);
+    CHECK(fixed);
+    return diagnostics();
+#endif
     puts("round,cpu,test,n,wall_ns,thread_ns,cycles,khz_before,khz_after,minflt,involuntary,majflt,voluntary,instructions,pmu_errno,nice,evicted,p95_ns,p99_ns,supported");
     for (int round = 0; round <= 11; round++) {
         for (int side = 0; side < 2; side++) {
@@ -383,3 +389,7 @@ int main(int argc, char **argv)
     }
     return 0;
 }
+
+#ifdef MI17_DIAGNOSTICS
+#include "mi17_diag.h"
+#endif
