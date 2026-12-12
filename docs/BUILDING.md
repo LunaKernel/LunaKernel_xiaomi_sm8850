@@ -38,6 +38,20 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 - 增量输出在 `work/cache/kernel/`，ccache 在 `work/cache/ccache/`。源码、工具链等依赖按组件校验和保存。后续打包工具下载失败，不影响已验组件在重跑中复用；未完成校验的组件不保存。精确命中仅跳过再次保存所需的扫描，不跳过输入校验：例如工具链仍须核对原始来源凭据及安装树。ccache 在 init 成功后、进入编译前才恢复。排查慢构建时对照各阶段耗时与 ccache 统计，不只看是否恢复缓存。
 - Image 内嵌配置与版本检查、目标 OTA 符号/CRC/提供者与同名冲突检查均为硬门禁。STG 只作参考：提取最多 300 秒，CI 另为强制终止留 5 秒、为归档和打包留 180 秒。不足以启动或提取超时记 `WARN`，不据残缺输出判断差异。
 
+## 小米 17 运行时对照
+
+在仓库根目录用 Zig 0.14.1 交叉编译一次，后续复用**同一二进制**。运行前确认 ADB 指向获准测试的 `pudding`、已允许 `su` 只读采集环境、手机静置且屏幕与供电状态一致。每版执行一次 `--serial`。它临时上传到 `/data/local/tmp/luna-mi17-bench-v1`，普通 shell 限时执行，核对摘要后删除；不锁频、清缓存或改变系统策略。原始批次、二进制摘要和前后环境写到 `evidence/device/`，不提交。
+
+```bash
+mkdir -p work/tools
+zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
+  tools/mi17_bench.c -o work/tools/luna-mi17-bench-v1
+python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL"
+python3 tools/mi17_bench.py --compare "$BASE_JSON" "$NEW_JSON"
+```
+
+CPU 4/7 交替运行，预热后取 11 批的单次均值中位数、MAD 和批均值 P90，不是单请求尾延迟。正百分比为耗时下降；优先看起止频率相同且双方均至少 5 批的交集，频率端点不能排除批内变频。PMU 不可用显示 `-`。先看纯用户态对照和温控、频率上限，再看 Binder（服务管理器同步 PING 和版本 ioctl 分开）、同簇跨核唤醒、VFS 缓存读、匿名缺页、Unix 套接字及 epoll。差值落在自然离散范围或缺少同频样本时不下性能结论。该基准不代表冷启动、闪存吞吐或实机功能验收。
+
 ## 交付与身份
 
 从该次 Actions 运行下载 `luna-delivery-<run_id>-<attempt>`：内含**只替换 Image 的 AK3 ZIP、配套官方 Manager APK 和 `delivery.json`**。清单记录提交、构建身份、两个附件的摘要，以及原始 Image 和审计 ZIP 的 SHA-256（`image_sha256`、`audit_sha256`）。从 AK3 ZIP 提取 Image 后，可用该值核对待验收的内核。审计 ZIP 单独下载，两类产物均保留 30 天。runner 对应目录为 `kernel_out/<build_id>/` 和 `work/audit/<build_id>/`。
