@@ -58,7 +58,8 @@ def llvm_arguments(args, tool):
     return result
 
 
-MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
+FAIR_CMD = 'kernel/sched/.fair.o.cmd'
+MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache', FAIR_CMD: 'kernel/sched/fair'}
 MLGO_OUTPUTS = {unit + '.o' for unit in MLGO_UNITS.values()}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 
@@ -89,7 +90,7 @@ def check_mlgo(enabled, relative, wrappers, tool, args, llvm, profile):
             or [a for a in args if a.startswith('-fprofile-sample-use=')] != ['-fprofile-sample-use=' + profile]
             or '-mgeneral-regs-only' not in args or '-mno-general-regs-only' in args
             or any(a.startswith(('@', '-Xclang', '-flto', '-emit-llvm', '-DMODULE')) for a in args)):
-        return 'invalid SLUB/dcache C producer'
+        return 'invalid MLGO C producer'
 
 
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
@@ -184,7 +185,12 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    fair = scope[-1:] == ['--fair-mlgo']
+    if fair:
+        scope.pop()
     mlgo = scope[-1:] == ['--slub-dcache-mlgo']
+    if fair and not mlgo:
+        raise SystemExit('fair MLGO requires SLUB/dcache MLGO')
     if mlgo:
         scope.pop()
     binder = scope[-1:] == ['--binder-remap']
@@ -201,7 +207,6 @@ def main():
     rows, issues = [], []
     counts = collections.Counter()
     required = {
-        ('kernel/sched/.fair.o.cmd', 'clang-c'),
         ('mm/.filemap.o.cmd', 'clang-c'),
         ('fs/f2fs/.node.o.cmd', 'clang-c'),
         ('rust/helpers/.helpers.bc.cmd', 'clang-c'),
@@ -233,7 +238,7 @@ def main():
                 continue
             key, command = line.split(' := ', 1)
             if relative in MLGO_UNITS and key.split('_', 1)[1] != MLGO_UNITS[relative] + '.o':
-                issues.append(relative + ': mismatched SLUB/dcache saved target')
+                issues.append(relative + ': mismatched MLGO saved target')
             for tokens in stages(command):
                 compiler = next((i for i, token in enumerate(tokens)
                                  if pathlib.Path(token).name in ('clang', 'rustc')), None)
@@ -244,11 +249,12 @@ def main():
                 target = last(args, '--target=').removeprefix('--target=') or 'host'
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
-                issue = check_mlgo(mlgo, relative, tokens[:compiler], tool, args, llvm, profile)
+                enabled = fair if relative == FAIR_CMD else mlgo
+                issue = check_mlgo(enabled, relative, tokens[:compiler], tool, args, llvm, profile)
                 if issue:
                     issues.append(relative + ': ' + issue)
                 if relative in MLGO_UNITS and (relative, 'clang-c') not in required:
-                    issues.append(relative + ': duplicate SLUB/dcache compiler stage')
+                    issues.append(relative + ': duplicate MLGO compiler stage')
                 if tool == 'clang' and '-c' not in args and '-emit-llvm' not in args:
                     continue
                 kind = 'rustc' if tool == 'rustc' else ('clang-asm' if source.endswith('.S')
@@ -317,8 +323,7 @@ def main():
                     if (sample or not skip_profile) and sample != prefix + profile:
                         issues.append(relative + ': missing or overridden AutoFDO profile')
                     required.discard((relative, kind))
-                    if (relative, kind) in {('kernel/sched/.fair.o.cmd', 'clang-c'),
-                                           ('mm/.filemap.o.cmd', 'clang-c'),
+                    if (relative, kind) in {('mm/.filemap.o.cmd', 'clang-c'),
                                            ('fs/f2fs/.node.o.cmd', 'clang-c'),
                                            ('rust/helpers/.helpers.bc.cmd', 'clang-c'),
                                            ('rust/.kernel.o.cmd', 'clang-bitcode')}:

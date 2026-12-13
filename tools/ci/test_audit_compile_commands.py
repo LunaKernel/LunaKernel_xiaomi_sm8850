@@ -14,7 +14,8 @@ import mi17_binder as binder
 
 
 class CompilerAuditTests(unittest.TestCase):
-    mlgo_units = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
+    baseline_units = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
+    mlgo_units = {**baseline_units, 'kernel/sched/.fair.o.cmd': 'kernel/sched/fair'}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -32,7 +33,7 @@ class CompilerAuditTests(unittest.TestCase):
                 "-Ztune-cpu=tune -Ctarget-feature=-neon -Ccodegen-units=1 -Zprofile-sample-use=prof "
                 f"'-Cllvm-args={llvm}'")
         self.rust = rust
-        for name in ('kernel/sched/.fair.o.cmd', 'mm/.filemap.o.cmd', 'fs/f2fs/.node.o.cmd',
+        for name in ('mm/.filemap.o.cmd', 'fs/f2fs/.node.o.cmd',
                      'rust/helpers/.helpers.bc.cmd'):
             self.save(name, self.clang + ' -fprofile-sample-use=prof src.c')
         self.save('rust/.kernel.o.cmd', rust + ' src.rs; ' + self.clang + ' src.bc')
@@ -154,40 +155,52 @@ class CompilerAuditTests(unittest.TestCase):
     def test_mlgo_make_scope_and_rollback(self):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
-        MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 RUST_BINDER_REMAP=$2
-        configure_slub_dcache_mlgo
+        MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 RUST_BINDER_REMAP=$3
+        configure_mlgo
         echo "audit:${MLGO_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
         '''
-        (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o fs/slub.o rust/kernel.o\n'
+        (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o kernel/sched/fair.o '
+                                            'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(switch, binder_switch='1'):
-            return subprocess.run(['bash', '-c', script, 'probe', switch, binder_switch], cwd=self.root,
+        def probe(base, fair, binder_switch='1'):
+            return subprocess.run(['bash', '-c', script, 'probe', base, fair, binder_switch], cwd=self.root,
                                   capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
-        for switch, opt, arg in [('0', '', ''), ('1', flags, '--slub-dcache-mlgo')]:
-            result = probe(switch)
+        for base, fair, arg in [('0', '0', ''), ('1', '0', '--slub-dcache-mlgo'),
+                                ('1', '1', '--slub-dcache-mlgo --fair-mlgo')]:
+            result = probe(base, fair)
             self.assertEqual(result.returncode, 0, result.stderr)
+            opt = flags if base == '1' else ''
             self.assertEqual(result.stdout.splitlines(), ['audit:' + arg, 'mm/slub.o:' + opt,
-                             'fs/dcache.o:' + opt, 'fs/slub.o:', 'rust/kernel.o:'])
-        self.assertNotEqual(probe('1', '0').returncode, 0)
-        self.assertNotEqual(probe('2').returncode, 0)
+                             'fs/dcache.o:' + opt, 'kernel/sched/fair.o:' + (flags if fair == '1' else ''),
+                             'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
+        for switches in [('1', '0', '0'), ('1', '1', '0'), ('2', '0'), ('0', '1'), ('1', '2')]:
+            self.assertNotEqual(probe(*switches).returncode, 0)
 
-    def test_mlgo_requires_two_exact_producers_on_top_of_binder(self):
-        flags = ('--binder-remap', '--slub-dcache-mlgo')
+    def test_mlgo_requires_exact_producers_on_top_of_binder(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')
         opt = '-mllvm -regalloc-enable-advisor=release'
         with self.assertRaisesRegex(SystemExit, 'requires Binder'):
             self.run_audit('--preflight', flags[1])
-        for record, unit in self.mlgo_units.items():
+        with self.assertRaisesRegex(SystemExit, 'requires SLUB/dcache'):
+            self.run_audit('--preflight', flags[0], flags[2])
+        for record, unit in self.baseline_units.items():
             self.save(record, self.producer(unit, opt))
+        self.run_audit('--preflight', *flags[:2])
+        with self.assertRaisesRegex(SystemExit, 'fair.o.cmd: missing'):
+            self.run_audit('--preflight', *flags)
+        self.save('kernel/sched/.fair.o.cmd', self.producer('kernel/sched/fair', opt))
+        with self.assertRaisesRegex(SystemExit, 'fair.o.cmd: .*misplaced MLGO'):
+            self.run_audit('--preflight', *flags[:2])
         self.run_audit('--preflight', *flags)
         with self.assertRaisesRegex(SystemExit, 'misplaced MLGO'):
             self.run_audit('--preflight', flags[0])
         for record, unit in self.mlgo_units.items():
             cmd = self.producer(unit, opt)
-            for bad, error in [('', 'missing required'), (cmd + '; ' + cmd, 'duplicate SLUB'),
+            for bad, error in [('', 'missing required'), (cmd + '; ' + cmd, 'duplicate MLGO'),
                                (cmd.replace(opt, ''), 'MLGO advisor'), (cmd.replace(opt, opt + ' ' + opt), 'MLGO advisor'),
                                (cmd.replace('release', 'default'), 'MLGO advisor'),
                                (cmd.replace('-O2', '-O3'), 'C producer'), ('echo ' + cmd, 'C producer'),
@@ -225,7 +238,7 @@ class CompilerAuditTests(unittest.TestCase):
             for record, unit in self.mlgo_units.items():
                 self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
             run.side_effect = [ir, profile]
-            self.run_audit('--binder-remap', '--slub-dcache-mlgo')
+            self.run_audit('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')
         self.assertEqual(run.call_args_list[1].args[0][1], self.root / (audit.BINDER_UNIT + '.bc'))
         output = (self.root / 'binder-autofdo.current.tsv').read_text()
         self.assertEqual(len(binder.tsv_rows(mapping, output, [remarks])), 9)

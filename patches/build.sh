@@ -96,17 +96,19 @@ configure_binder_remap() {
     BINDER_AUDIT_ARGS=(--binder-remap)
 }
 
-configure_slub_dcache_mlgo() {
+configure_mlgo() {
+    local units='mm/slub.o fs/dcache.o'
     MLGO_AUDIT_ARGS=()
-    case "${SM8850_SLUB_DCACHE_MLGO:?缺少 SLUB/dcache MLGO 开关}" in
-        0) return 0 ;;
-        1) ;;
-        *) die "SLUB/dcache MLGO 开关只能为 0 或 1" ;;
+    case "${SM8850_SLUB_DCACHE_MLGO:?缺少 SLUB/dcache MLGO 开关}:${SM8850_FAIR_MLGO:?缺少 fair MLGO 开关}" in
+        0:0) return 0 ;;
+        1:0) MLGO_AUDIT_ARGS=(--slub-dcache-mlgo) ;;
+        1:1) MLGO_AUDIT_ARGS=(--slub-dcache-mlgo --fair-mlgo)
+             units+=' kernel/sched/fair.o' ;;
+        *) die "MLGO 开关只能为 0 或 1，fair 须叠加在 SLUB/dcache 基线上" ;;
     esac
-    [ "${RUST_BINDER_REMAP}" = 1 ] || die "SLUB/dcache MLGO 须叠加在 Binder 映射基线上"
+    [ "${RUST_BINDER_REMAP}" = 1 ] || die "MLGO 须叠加在 Binder 映射基线上"
     # 递归 make 在编译规则内展开完整目标名，不向其他同名对象或 Rust 后端传参。
-    MAKE_ARGS+=('CFLAGS_KERNEL=$(if $(filter mm/slub.o fs/dcache.o,$@),-mllvm -regalloc-enable-advisor=release)')
-    MLGO_AUDIT_ARGS=(--slub-dcache-mlgo)
+    MAKE_ARGS+=('CFLAGS_KERNEL=$(if $(filter '"${units}"',$@),-mllvm -regalloc-enable-advisor=release)')
 }
 
 verify_autofdo_compile_commands() {
@@ -1757,7 +1759,7 @@ AUDIT_DRIFT_COUNT=0
 verify_autofdo_profile
 MAKE_ARGS+=(CLANG_AUTOFDO_PROFILE="${AUTOFDO_PROFILE}")
 configure_binder_remap
-configure_slub_dcache_mlgo
+configure_mlgo
 
 log_step "生成 Android 16 GKI ${COMMON_VERSION} 配置"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" gki_defconfig
