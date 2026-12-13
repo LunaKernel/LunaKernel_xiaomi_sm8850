@@ -152,6 +152,12 @@ python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mo
 3. **紧接着测。** 预先触页、生成名字、查频，记录处理结束至批起表的间隔。测 128 个新名字首查与同名复查，或 128 次空 PING（首笔及后 127 笔另列 wall）。计时开销保留；缺页和切换覆盖整次试验。`sample_ms` 仅是进程前后快照，不外推到短批。另以相同算术预热交错测 `gettid` 包装器和直接 `svc`，只记用户计时函数的 SP 模 64。
 4. **[重放](../tools/mi17_condition.py)。** 只接收同次采集的五进程，温差含控制器峰值，跨启动限同内核版本、同注记和同槽。先报每格原始成本与进程间标准差，再按同进程、核、轮计算两种历史的 CPU 成本差（32 减 4 MiB）。`CPU shift` 是干预本身的成本偏移；`change vs` 是平均绝对差的变化，负值表示差距缩小；`omit` 为分别留一进程或同序整轮的范围。间隔超过 5 µs 只计数，不能据此挑样。
 
+## 小米 17 DDR 绑定验收
+
+`OS4.0.8.0.XPCCNXM` 的 vendor 加载脚本并行启动独立的 `modprobe`，列表顺序不保证 DDR Fast Path 的注册顺序。项目只对 GNU Build ID 为 `aa3e6ac2347fa7b8796d5f2426f87f16b396ef90` 的 `sched_entity_freq` 首次初始化等待一次；不在驱动回调、模块锁或 COMING 通知链中等待。按真实绑定唤醒，预算一秒，超时仍用原厂初始化，不能保证迟到、失败或重载时的顺序。
+
+验收时核对当次早期内核日志中的 `mi17: DDR MEMLAT bound before sched_entity_freq` 和等待时间；`timeout`、`skipping wait` 或缺少标记均不能算命中。原厂调度模块的 DDR 注册单独返回 `-22` 可以是正常结果，但模块本身、调度接口及其他预期模块须正常加载。确认 `soc:qcom,memlat:ddr` 绑定 `qcom-memlat`，DDR/LLCC/DDRQOS 三组的 4/3/4 个监视器在开机后和稳定后都可读；`memlat` 为 live 或顶层频率可读都不充分。另核对启动耗时、32 MiB 依赖访存和固定算术对照，不把驱动读数当作硬件驻留。
+
 ## 交付与身份
 
 从该次 Actions 运行下载 `luna-delivery-<run_id>-<attempt>`：内含**只替换 Image 的 AK3 ZIP、配套官方 Manager APK 和 `delivery.json`**。清单记录提交、构建身份、两个附件的摘要，以及原始 Image 和审计 ZIP 的 SHA-256（`image_sha256`、`audit_sha256`）。从 AK3 ZIP 提取 Image 后，可用该值核对待验收的内核。审计 ZIP 单独下载，两类产物均保留 30 天。runner 对应目录为 `kernel_out/<build_id>/` 和 `work/audit/<build_id>/`。

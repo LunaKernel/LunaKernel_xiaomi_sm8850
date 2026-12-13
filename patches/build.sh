@@ -611,6 +611,7 @@ verify_susfs_source_state() {
     {
         printf '%s\n' drivers/Kconfig drivers/Makefile drivers/kernelsu
         patch_paths_excluding "${TEGRA_MC_KMI_PATCH_FILE}"
+        printf '%s\n' kernel/module/main.c
         patch_paths_excluding "${common_patch}" \
             fs/notify/fdinfo.c
         printf '%s\n' fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
@@ -1070,6 +1071,7 @@ verify_project_config() {
     local symbol
     for symbol in \
         GKI_HACKS_TO_FIX IKCONFIG IKCONFIG_PROC \
+        OF KALLSYMS STACKTRACE_BUILD_ID \
         BASIC_MODVERSIONS EXTENDED_MODVERSIONS GENDWARFKSYMS \
         RUST RUSTC_CLANG_LLVM_COMPATIBLE RUST_INLINE_HELPERS \
         BPF BPF_JIT BPF_JIT_ALWAYS_ON BPF_UNPRIV_DEFAULT_OFF \
@@ -1769,6 +1771,10 @@ verify_project_patch "Tegra MC opaque-pointer KMI compatibility" \
     "${TEGRA_MC_KMI_PATCH_ID}"
 git -C "${COMMON_DIR}" apply --reverse --check "${TEGRA_MC_KMI_PATCH_FILE}" || \
     die "Tegra MC opaque-pointer KMI compatibility patch status is invalid"
+verify_project_patch "小米 17 DDR MEMLAT 首次绑定顺序适配" \
+    "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" "${MI17_MEMLAT_PATCH_SHA256}" "${MI17_MEMLAT_PATCH_ID}"
+git -C "${COMMON_DIR}" apply --reverse --check "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" || \
+    die "小米 17 DDR MEMLAT 顺序适配不完整"
 verify_final_source_deltas
 EXPECTED_RELEASE="${COMMON_VERSION}${KERNEL_LOCALVERSION}"
 EXPECTED_VERSION_LINE="Linux version ${EXPECTED_RELEASE} (${KERNEL_BUILD_USER}@${KERNEL_BUILD_HOST}) (${CI_CLANG_VERSION_LINE:?缺少 Clang 版本 pin}, ${CI_LLD_VERSION_TEXT:?缺少 LLD 版本 pin}) #${KERNEL_BUILD_VERSION} SMP PREEMPT ${KERNEL_BUILD_TIMESTAMP}"

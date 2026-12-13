@@ -263,6 +263,7 @@ verify_susfs_integration() {
     {
         printf '%s\n' drivers/Kconfig drivers/Makefile drivers/kernelsu
         patch_paths_excluding "${TEGRA_MC_KMI_PATCH_FILE}"
+        printf '%s\n' kernel/module/main.c
         patch_paths_excluding "${COMMON_SUSFS_PATCH_FILE}" \
             fs/notify/fdinfo.c
         printf '%s\n' fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
@@ -562,6 +563,10 @@ verify_project_patch "Tegra MC opaque-pointer KMI compatibility" \
     "${TEGRA_MC_KMI_PATCH_ID}"
 git -C "${COMMON_DIR}" apply --reverse --check "${TEGRA_MC_KMI_PATCH_FILE}" || \
     die "Tegra MC opaque-pointer KMI compatibility patch status is invalid"
+verify_project_patch "小米 17 DDR MEMLAT 首次绑定顺序适配" \
+    "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" "${MI17_MEMLAT_PATCH_SHA256}" "${MI17_MEMLAT_PATCH_ID}"
+git -C "${COMMON_DIR}" apply --reverse --check "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" || \
+    die "小米 17 DDR MEMLAT 顺序适配不完整"
 verify_repo_identity "KernelSU ${KSU_REF}" "${KSU_DIR}" "${KSU_REPO}" "${KSU_COMMIT}"
 verify_repo_identity "SUSFS ${SUSFS_REF}" "${SUSFS_DIR}" "${SUSFS_REPO}" "${SUSFS_COMMIT}"
 [ -z "$(git -C "${SUSFS_DIR}" status --porcelain)" ] || die "SUSFS 上游工作树不干净"

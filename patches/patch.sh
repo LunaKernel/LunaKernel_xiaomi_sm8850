@@ -198,6 +198,10 @@ apply_project_patch_once "AOSP r21 Tegra 不透明指针 KMI 兼容标注" \
     "${TEGRA_MC_KMI_PATCH_SHA256}" \
     "${TEGRA_MC_KMI_PATCH_ID}"
 
+apply_project_patch_once "小米 17 DDR MEMLAT 首次绑定顺序适配" \
+    "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" \
+    "${MI17_MEMLAT_PATCH_SHA256}" "${MI17_MEMLAT_PATCH_ID}"
+
 if [ "${ENABLE_TIMER_BASE_FAST_PATH}" = "1" ]; then
     verify_backport_bundle_patch "${HOST_WORKSPACE_DIR}" "${TIMER_BASE_FAST_PATH_COMMIT}" \
         "${TIMER_BASE_FAST_PATH_PATCH_ID}" \

@@ -20,6 +20,7 @@
 
 - **回移**：以 [`patches/backports/`](../patches/backports/) 清单限定来源和顺序。selected 集合不可拆；independent 每份清单一个逻辑项（含不可拆的前置和补修），独立固定 SHA-256。用临时 Git index 验证单项应用、撤销和全量有序重放；说明配置、UAPI、syscall、ABI/KMI 影响。小米 vendor hooks 仅引入选定的官方接口及配套 ABI，策略由 vendor 模块提供。
 - **限定适配**：Kbuild 特例限 670/680 的 kallsyms 索引和参数探测缓存，验证结果及参数顺序等价，保留原生 Kconfig 语法。tegra_mc 补丁仅用 `ANDROID_KABI_TYPE_STRING` 固定两个不透明指针的版本字符串；固定 SHA-256、patch-id 和差异，不改布局、机器 ABI 或运行时代码。
+- **小米 17 设备特例**：[DDR MEMLAT 顺序适配](../patches/mi17-memlat-order.patch)是项目自有代码，仅允许固定调度模块首次初始化前有界等待 DDR 组绑定，超时放行。不改原厂模块、投票接口、加载结果或闭包。更换 OTA 须复核模块 Build ID、DT、加载脚本与竞争条件；厂商解决后移除。
 - **KernelSU / SUSFS**：内置 KernelSU，嵌入独立构建的 arm64 静态 preinit runner。SUSFS 的 common、KernelSU 补丁来自同一官方提交；只交付内核能力，保留原生 inotify fdinfo，关闭 `OPEN_REDIRECT`，日志默认关闭。外部组件先原样接入，只做必要的集成适配，不代修组件内部问题。
 - **BBG / IPSet**：BBG 按 KernelSU 凭据保护块设备及 raw SCSI、UFS BSG、io_uring、共享可写映射入口，保留官方槽位匹配、boot/recovery 白名单和限速日志。主仓保留 IPSet 内核支持，用户态模块由 [extra-modules](https://github.com/LunaKernel/extra-modules) 独立交付。
 
