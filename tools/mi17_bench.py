@@ -49,10 +49,13 @@ PEER_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt 
 COST = ('wall_ns', 'thread_ns')
 PEER_COST = COST + ('peer_ns', 'total_cpu_ns')
 PATHS = dict(lookup_first=128, lookup_repeat=128, lookup_hit=128, vma_split_merge=512, vma_teardown=1)
+RENAME = dict(rename_move=31, rename_exchange=31, rename_exists=31)
 PATH_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt involuntary majflt voluntary '
                 'nice supported').split()
-SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER, 'paths': list(PATHS)}
-CLAMPED = ('fixed', 'diag', 'peer', 'window', 'paths')
+SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER,
+          'paths': list(PATHS), 'rename': list(RENAME)}
+CLAMPED = ('fixed', 'diag', 'peer', 'window', 'paths', 'rename')
+IDENTIFIED = ('window', 'rename')
 SWAP = ('pageout_256k', 'refault_256k')
 TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
     t for t in DIAG if t.startswith('binder_'))
@@ -134,8 +137,9 @@ def validate_peer(key, row, index):
     row['total_cpu_ns'] = row['thread_ns'] + row['peer_ns']
 
 
-def path_order():
-    blocks = [('lookup_first', 'lookup_repeat'), ('lookup_hit',), ('vma_split_merge',), ('vma_teardown',)]
+def path_order(mode='paths'):
+    blocks = ([(t,) for t in RENAME] if mode == 'rename' else
+              [('lookup_first', 'lookup_repeat'), ('lookup_hit',), ('vma_split_merge',), ('vma_teardown',)])
     for r in range(12):
         shift = r % len(blocks)
         for cpu in ((7, 4) if r % 2 else (4, 7)):
@@ -146,15 +150,15 @@ def path_order():
 
 def parse(raw, mode='legacy'):
     samples = {}
-    order = {'window': window.order, 'paths': path_order}.get(mode, diag_order)()
+    work = {'paths': PATHS, 'rename': RENAME}.get(mode)
+    order = path_order(mode) if work else window.order() if mode == 'window' else diag_order()
     reader = csv.DictReader(io.StringIO(raw))
     if (mode == 'window') != (reader.fieldnames in (window.COLUMNS, window.V2_COLUMNS)):
         raise ValueError('window columns do not match mode')
-    for name, columns in (('peer', PEER_COLUMNS), ('paths', PATH_COLUMNS)):
-        if (mode == name) != (reader.fieldnames == columns):
-            raise ValueError(f'{name} columns do not match mode')
+    if (mode == 'peer') != (reader.fieldnames == PEER_COLUMNS) or bool(work) != (reader.fieldnames == PATH_COLUMNS):
+        raise ValueError(f'{mode} columns do not match mode')
     for row in reader:
-        if mode in ('peer', 'window', 'paths') and (None in row or None in row.values()):
+        if mode in ('peer', 'window', 'paths', 'rename') and (None in row or None in row.values()):
             raise ValueError(f'malformed {mode} sample')
         key = (int(row['cpu']), row['test'], int(row['round']))
         if key in samples:
@@ -181,8 +185,8 @@ def parse(raw, mode='legacy'):
                 validate_peer(key, values, len(samples))
             elif mode == 'window':
                 window.validate(key, values, next(order, None))
-            elif mode == 'paths' and (key != next(order, None) or values['n'] != PATHS[key[1]]):
-                raise ValueError(f'paths order or work mismatch: {key}')
+            elif work and (key != next(order, None) or values['n'] != work[key[1]]):
+                raise ValueError(f'{mode} order or work mismatch: {key}')
         samples[key] = values
     if mode == 'window':
         if next(order, None) is not None:
@@ -217,7 +221,7 @@ def summary(raw, mode='legacy'):
             result[f'{cpu}:{test}'] = dict(ns=m, valid=len(batches), p90_ns=sorted(wall)[(9 * len(wall)-1)//10],
                 mad_pct=100 * statistics.median(abs(x - m) for x in wall) / m,
                 thread_ns=statistics.median(series('thread_ns')),
-                cycles=None if mode in ('diag', 'peer', 'paths') else statistics.median(series('cycles')) or None,
+                cycles=None if mode in ('diag', 'peer', 'paths', 'rename') else statistics.median(series('cycles')) or None,
                 minflt=statistics.median(series('minflt')))
             if mode != 'legacy':
                 values = result[f'{cpu}:{test}']
@@ -230,7 +234,7 @@ def summary(raw, mode='legacy'):
                     values.update(load_ns=statistics.median(b['load_ns'] for b in batches),
                                   gap_ns=statistics.median(b['gap_ns'] for b in batches),
                                   ref_acks=sum(b['ref_acks'] for b in batches))
-                values.update(instructions=None if mode in ('diag', 'peer', 'paths') else statistics.median(series('instructions')) or None,
+                values.update(instructions=None if mode in ('diag', 'peer', 'paths', 'rename') else statistics.median(series('instructions')) or None,
                               majflt=statistics.median(series('majflt')),
                               preempted=sum(b['involuntary'] > 0 for b in batches))
                 if test in TAIL:
@@ -279,7 +283,7 @@ def connection(args):
     return adb
 
 
-def fixed_script(before):
+def fixed_script(before, mode='fixed'):
     bounds = []
     for p, target in CLOCKS.items():
         d = f'{POLICY}{p}/'
@@ -290,7 +294,7 @@ def fixed_script(before):
     control = ' '.join(bounds) + '\n' + CONTROL.read_text(encoding='utf-8')
     # $! 属于当前 shell；只有受信任的控制脚本获得 root，子进程仍为 uid 2000。
     return f'''set -eu
-{REMOTE} fixed </dev/null &
+{REMOTE} {'rename' if mode == 'rename' else 'fixed'} </dev/null &
 pid=$!
 abort() {{ if [ "$(readlink /proc/$pid/exe)" = {REMOTE} ]; then kill -KILL "$pid"; fi; }}
 trap abort EXIT
@@ -319,7 +323,7 @@ def validate_control(meta):
 def binary(mode):
     # 各模式使用互斥临时产物；peer 不改原 v2/diag 二进制。
     return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v2'),
-            'paths': BINARY.with_name('luna-mi17-paths-v1')}.get(mode, BINARY)
+            'paths': BINARY.with_name('luna-mi17-paths-v1'), 'rename': BINARY.with_name('luna-mi17-rename-v1')}.get(mode, BINARY)
 
 
 def execute(adb, mode, before, sha):
@@ -332,7 +336,7 @@ def execute(adb, mode, before, sha):
         verify()
         adb('shell', f'chmod 700 {REMOTE}')
         if mode in CLAMPED:
-            return adb('shell', '-T', 'sh -s', script=fixed_script(before), timeout=60)
+            return adb('shell', '-T', 'sh -s', script=fixed_script(before, mode), timeout=60)
         return adb('shell', f'timeout -k 2 45 {REMOTE} dynamic', timeout=55)
     finally:
         verify()
@@ -359,7 +363,7 @@ def record(args, first=None):
     adb = connection(args)
     sha = hashlib.sha256(binary(args.mode).read_bytes()).hexdigest()
     start = datetime.datetime.now(datetime.timezone.utc)
-    extra = window.IDENTITY if args.mode == 'window' else ''
+    extra = window.IDENTITY if args.mode in IDENTIFIED else ''
     before = snapshot(adb, (window.IDLE if extra and not first else '') + extra)
     print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
     ready(before)
@@ -369,10 +373,10 @@ def record(args, first=None):
                   or environment(before) != environment(first['before'])):
         raise ValueError('series interrupted: binary, kernel or environment changed')
     if args.mode in CLAMPED:
-        fixed_script(before)  # 上传前排除不可用频点
+        fixed_script(before, args.mode)  # 上传前排除不可用频点
     data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, mode=args.mode, complete=False,
                 controller_sha256=hashlib.sha256(CONTROL.read_bytes()).hexdigest())
-    if args.mode == 'window':
+    if args.mode in IDENTIFIED:
         if not first:
             window.idle_check(before)
         identity = window.identity(before)
@@ -399,7 +403,7 @@ def record(args, first=None):
                 data['csv'] = '\n'.join(line for line in raw if not line.startswith('@'))
             finally:
                 after = data['after'] = snapshot(adb, extra)
-                if args.mode == 'window' and window.identity(after) != identity:
+                if args.mode in IDENTIFIED and window.identity(after) != identity:
                     raise ValueError('kernel or boot changed during measurement; verify restoration')
                 if environment(before) != environment(after):
                     changed = set(environment(before).items()) ^ set(environment(after).items())
@@ -680,7 +684,7 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
     if len({x['binary_sha256'] for x in runs}) != 1:
         raise ValueError('benchmark binary mismatch')
     mode = base[0].get('mode', 'legacy')
-    if mode in ('peer', 'window', 'paths') and (thp_experiment or not base[0].get('controller_sha256')):
+    if mode in ('peer', 'window', 'paths', 'rename') and (thp_experiment or not base[0].get('controller_sha256')):
         raise ValueError(f'{mode} requires a fixed controller and unchanged policy')
     if any(x.get('mode', 'legacy') != mode or x.get('controller_sha256') != base[0].get('controller_sha256')
            for x in runs):
@@ -711,9 +715,11 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
         raise ValueError(f'cross-group environment mismatch: {diff}')
     if thp_experiment:
         print('THP policy experiment, inclusive fault paths:', sorted(diff))
-    if mode == 'window':
+    if mode in IDENTIFIED:
         groups = [sorted(g, key=lambda x: datetime.datetime.fromisoformat(x['start_utc'])) for g in groups]
-        window.validate_groups(groups, contrast=window_contrast)
+        different = mode == 'rename' and new is not None and base[0]['before']['release'] != new[0]['before']['release']
+        window.validate_groups(groups, contrast=window_contrast or different)
+    if mode == 'window':
         rows = [[parse(x['csv'], mode) for x in group] for group in groups]
         report_context(groups)
         window.report(rows, mad, contrast=window_contrast)
@@ -727,6 +733,8 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
     elif mode == 'paths':
         print('lookup: per fstatat; split_merge: per mprotect pair; teardown: per whole arena; '
               'not kernel call counts or asynchronous reclaim CPU')
+    elif mode == 'rename':
+        print('F2FS same directory: per renameat2, move=NOREPLACE, exchange=EXCHANGE, exists=EEXIST (VFS control)')
     costs = PEER_COST if mode == 'peer' else COST
     print(mode, 'ns/op; MAD% across independent runs; positive delta = lower latency')
     if mode != 'legacy':
@@ -849,9 +857,10 @@ if __name__ == '__main__':
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
     parser.add_argument('--mode', choices=(*CLAMPED, 'dynamic', 'ui'),
-                        help='fixed/diag/peer/window/paths clamp both clusters, ui controls Settings; offline: select ZIP cohort')
+                        help='fixed/diag/peer/window/paths/rename clamp both clusters; rename creates temporary files; '
+                             'ui controls Settings; offline: select ZIP cohort')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
-    parser.add_argument('--notes-sha256', help='window: expected SHA-256 of /sys/kernel/notes')
+    parser.add_argument('--notes-sha256', help='window/rename: expected SHA-256 of /sys/kernel/notes')
     parser.add_argument('--repeat-of', nargs=5, type=pathlib.Path, metavar='JSON',
                         help='window: first boot records, require a matching new boot before uploading')
     parser.add_argument('--window-contrast', action='store_true',
@@ -859,14 +868,16 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.window_contrast and not (args.compare and args.new and args.mode in (None, 'window')):
         parser.error('--window-contrast requires --compare BASE... --new NEW... with window records')
-    if (args.repeat_of or args.notes_sha256) and not (args.serial and args.mode == 'window'):
-        parser.error('--repeat-of and --notes-sha256 are for window recording only')
+    if args.repeat_of and not (args.serial and args.mode == 'window'):
+        parser.error('--repeat-of is for window recording only')
+    if args.notes_sha256 and not (args.serial and args.mode in IDENTIFIED):
+        parser.error('--notes-sha256 is for window/rename recording only')
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
-            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|paths|ui')
-        if args.mode == 'window':
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|paths|rename|ui')
+        if args.mode in IDENTIFIED:
             if args.runs != 5 or not re.fullmatch('[0-9a-f]{64}', args.notes_sha256 or ''):
-                parser.error('window requires --runs 5 and --notes-sha256 SHA256')
+                parser.error(f'{args.mode} requires --runs 5 and --notes-sha256 SHA256')
             if args.repeat_of:
                 args.repeat_of = load_runs(args.repeat_of, None)
                 if any(x.get('mode') != 'window' for x in args.repeat_of):

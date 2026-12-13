@@ -332,14 +332,27 @@ static void measure(int cpu, int round, unsigned test)
 int main(int argc, char **argv)
 {
     CHECK(getuid() == 2000 && geteuid() == 2000 && sysconf(_SC_PAGESIZE) == 4096);
+#ifdef MI17_RENAME
+    CHECK(argc == 2 && !strcmp(argv[1], "rename"));
+    int fixed = 1;
+#else
+#line 335
     CHECK(argc == 2 && (!strcmp(argv[1], "fixed") || !strcmp(argv[1], "dynamic")));
     int fixed = !strcmp(argv[1], "fixed");
+#endif
+#line 337
     alarm(40);
     priority = fixed ? -10 : 0;
     CHECK(!getpriority(PRIO_PROCESS, 0));
     CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
     if (fixed) CHECK(!raise(SIGSTOP));  // 等待设备端控制器完成限频和 renice
     CHECK(getpriority(PRIO_PROCESS, 0) == priority);
+#ifdef MI17_RENAME
+    int rename_diagnostics(void);
+    CHECK(fixed);
+    return rename_diagnostics();
+#endif
+#line 343
 #ifdef MI17_PATHS
     int path_diagnostics(void);
     CHECK(fixed);
@@ -408,8 +421,10 @@ int main(int argc, char **argv)
     return 0;
 }
 
-#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) + defined(MI17_PATHS) > 1
+#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) + defined(MI17_PATHS) + defined(MI17_RENAME) > 1
 #error "build diagnostic modes separately"
+#elif defined(MI17_RENAME)
+#include "mi17_rename.h"
 #elif defined(MI17_PATHS)
 #include "mi17_paths.h"
 #elif defined(MI17_WINDOW)

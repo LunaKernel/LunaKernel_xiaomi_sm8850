@@ -65,8 +65,8 @@ def ordered(group, mode):
 
 def report(base, sample, old=None):
     mode = base[0]['mode']
-    if mode not in ('window', 'paths', 'peer'):
-        raise ValueError('expected window, paths or peer')
+    if mode not in ('window', 'paths', 'peer', 'rename'):
+        raise ValueError('expected window, paths, peer or rename')
     groups = [ordered(g, mode) for g in ([base, sample] if old is None else [base, sample, old])]
     a, b = (g[0]['before'] for g in groups[:2])
     contrast = mode == 'window' and a['release'] != b['release']
@@ -83,8 +83,8 @@ def report(base, sample, old=None):
     rows = [[bench.parse(x['csv'], mode) for x in g] for g in groups]
     if mode == 'window':
         suites = {m: [(c, m+s) for c, s in bench.window.CELLS] for m in ('timed', 'count')}
-    elif mode == 'paths':
-        suites = {t: [(4, t), (7, t)] for t in bench.PATHS}
+    elif mode in ('paths', 'rename'):
+        suites = {t: [(4, t), (7, t)] for t in bench.SUITES[mode]}
     else:
         suites = {t: [(4, t), (7, t)] for t in bench.PEER}
         suites['roundtrip+cross'] = [(c, t) for c in (4, 7) for t in bench.PEER]

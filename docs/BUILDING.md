@@ -77,7 +77,7 @@ python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 
 累计成本中的 `slow` 按各组自己的批次单位成本中位数 × 1.25 统计。可比路径另列 `slow_vs_base`：用同一核、测试和指标的基线阈值统计新组超限批次，识别整组变慢但组内离群减少的情况。两者都不剔除批次，不替代累计成本或请求尾延迟。
 
-**[离线敏感性复核](../tools/mi17_sensitivity.py)。** `window`、`paths`、`peer` 每组五份原始 JSON，按[基线索引](PERFORMANCE.md#滚动基线)选组。先输出常规对照。追加的 `raw`、`limited`、`omit` 是**成本变化，正值为变慢**。
+**[离线敏感性复核](../tools/mi17_sensitivity.py)。** `window`、`paths`、`peer`、`rename` 每组五份原始 JSON，按[基线索引](PERFORMANCE.md#滚动基线)选组。先输出常规对照。追加的 `raw`、`limited`、`omit` 是**成本变化，正值为变慢**。`peer` 先看同簇和跨簇各自的变化，再看综合值。
 
 ```bash
 python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${NEW[@]}"
@@ -94,6 +94,7 @@ python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${HIST[@]}" --ol
 |---|---|---|
 | [window](../tools/mi17_window.h) | `MI17_WINDOW` / `luna-mi17-window-v2` | 独立测 Binder；五进程，预热后十轮，每核、每载荷的 `timed` 单项 300 ms，按实际次数和时间计算。固定次数、逐笔计时和 `gettid` 不变。历史 v1（100 ms）只按原协议重放，不与 v2 混比。 |
 | [paths](../tools/mi17_paths.h) | `MI17_PATHS` / `luna-mi17-paths-v1` | 只读查找：每批 128 个新名字首次/重复 ENOENT，热命中作对照；VMA 拆合按一对 `mprotect`、销毁按整片 `munmap` 计。不清缓存，不能推定内核命中次数或异步回收成本。 |
+| [rename](../tools/mi17_rename.h) | `MI17_RENAME` / `luna-mi17-rename-v1` | **独立授权的写入模式**，不随 `paths` 执行。要求 F2FS，每进程在 `/data/local/tmp` 新建随机私有目录和两个空文件。分测同目录移至空名、交换、目标已存在拒绝；每批 31 次 `renameat2`，两核各预热一轮再测 11 轮。 |
 | [fixed / dynamic](../tools/mi17_bench.c) | 无 / `luna-mi17-bench-v2` | 定频综合负载或自然调频子集。定频含[内存与文件](../tools/mi17_memory.h)测试，对自身页换出、匿名 F2FS 临时写入每进程 3296 KiB，非持续压力或闪存吞吐。 |
 | [diag](../tools/mi17_diag.h) | `MI17_DIAGNOSTICS` / `luna-mi17-diag-v1` | 前序负载、普通与强对象事务；匿名 F2FS 每进程写入 1856 KiB。配对差为左减右，正值较慢；`ref_acks=0` 不证明覆盖确认路径。 |
 | [peer](../tools/mi17_peer.h) | `MI17_PEER` / `luna-mi17-peer-v1` | 分列同簇、跨簇 futex 往返 wall 和尾延迟。逐进程核对 `Σ(调用端 CPU + 对端 CPU) / Σwall`，只作诊断，不代表 Binder 服务端。 |
@@ -104,11 +105,12 @@ python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${HIST[@]}" --ol
 mkdir -p work/tools
 zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
   -DMI17_WINDOW tools/mi17_bench.c -o work/tools/luna-mi17-window-v2
-# NOTES 为事先核实的目标 Image 内核注记 SHA-256；其他模式替换模式名并去掉 --notes-sha256
+# NOTES 为事先核实的目标 Image 内核注记 SHA-256；仅 window 和 rename 要求此参数
 python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode window --notes-sha256 "$NOTES"
 ```
 
-- **预检。** [窗口模式](../tools/mi17_window.py)上传前查两段约 2 秒的非 idle 占比，均须 ≤20%，失败停止。CPU PSI 仅记录。默认五进程不是五次启动。只有专项同版跨启动复测才加 `--repeat-of "${FIRST[@]}"`，不用于换版或同次启动。
+- **预检。** `window` 和 `rename` 共用[启动校验](../tools/mi17_window.py)，上传前查两段约 2 秒的非 idle 占比，均须 ≤20%，失败停止。CPU PSI 仅记录。五进程不是五次启动。只有 `window` 同版跨启动复测才加 `--repeat-of "${FIRST[@]}"`，不用于换版或同次启动。
+- **重命名边界。** `rename` 使用独立入口，核对内核注记和启动身份。`NOREPLACE` 成功与 `EXCHANGE` 分开报，`EEXIST` 可能在 VFS 即返回，只作负对照。批后核验两个 inode 和空名，正常退出仅清理自建对象；强杀可能残留 `luna-rename-*`，须先核实，不批量删除。不测覆盖、跨目录、持久化或闪存吞吐，不能拿 `paths` 补缺失基线。
 - **隔离与恢复。** 微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，验摘要、`chmod 700`、运行后复核删除。`su` 读环境；除 `dynamic` 外用[控制器](../tools/mi17_control.sh)临时设置 nice −10、policy0/6 为 2496000/2880000 kHz，退出时恢复并回读原上下限。`dynamic` 保留 WALT、nice 0。不改温控、THP、ZRAM 或清缓存。断连或控制器被强杀不能保证恢复，先核实原值，不盲目重试。
 - **解释。** 环境、协议、频率或记录校验失败不拼组；温差上限 3 °C，窗口低温例外要求全部快照和控制器峰值 ≤25.5 °C。`all-valid` 含全部有效路径，`matched` 只含匹配路径；仅有意改变 THP 时用 `--thp-experiment`。`slow` / `extra` 解释慢批，不剔除也不重复计费。`fixed` 的进程重采样与留出只说明组内敏感性。取舍见[性能判据](PERFORMANCE.md)。
 

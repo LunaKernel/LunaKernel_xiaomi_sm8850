@@ -168,6 +168,42 @@ class ControlledTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.parse(bad, 'paths')
 
+    def test_rename_is_opt_in_and_checks_whole_series(self):
+        self.assertIn(bench.REMOTE + ' rename </dev/null', bench.fixed_script(self.info, 'rename'))
+        self.assertIn(bench.REMOTE + ' fixed </dev/null', bench.fixed_script(self.info, 'paths'))
+        source = (bench.ROOT / 'tools/mi17_rename.h').read_text(encoding='utf-8')
+        lines = [re.search(r'puts\("(round,cpu,.*?)"\);', source)[1]]
+        for r in range(12):
+            for cpu in ((7, 4) if r % 2 else (4, 7)):
+                khz = bench.CLOCKS[0 if cpu == 4 else 6]
+                for i in range(3):
+                    t = ('rename_move', 'rename_exchange', 'rename_exists')[(r+i) % 3]
+                    lines.append(f'{r},{cpu},{t},31,62000,31000,{khz},{khz},0,0,0,0,-10,1')
+        raw = '\n'.join(lines)
+        self.assertEqual(bench.summary(raw, 'rename')['7:rename_exchange']['thread_ns'], 1000)
+        for bad in (raw.replace(',31,', ',32,', 1), raw.replace(',-10,1', ',-10,0', 1),
+                    raw.replace('rename_exists', 'lookup_hit', 1), '\n'.join(lines[:-1]),
+                    '\n'.join([lines[0], lines[2], lines[1], *lines[3:]])):
+            with self.assertRaises(ValueError):
+                bench.parse(bad, 'rename')
+        with self.assertRaises(ValueError):
+            bench.parse(raw, 'paths')
+        base, new, _ = self.window_groups()
+        for i, x in enumerate(base + new):
+            x.update(mode='rename', csv=raw.replace('62000', str(62000+i), 1))
+            if i >= 5:
+                for key in ('before', 'after'):
+                    x[key].update(release='6.12.92-android16-luna-g9c89b1c8-4k', notes_sha256='f'*64)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            sensitivity.report(base, new)
+            for name in bench.RENAME:
+                self.assertIn(name + ' thread_ns base=1000.00', out.getvalue())
+            with self.assertRaisesRegex(ValueError, 'five processes'):
+                bench.compare(base[:4])
+            new[-1]['after']['boot_sha256'] = 'c'*64
+            with self.assertRaisesRegex(ValueError, 'changed within'):
+                bench.compare(base, new)
+
     def test_peer_pairing_and_protocol(self):
         self.assertEqual(len({bench.binary(m) for m in ('fixed', 'diag', 'peer')}), 3)
         self.assertIn('peer', bench.CLAMPED)
