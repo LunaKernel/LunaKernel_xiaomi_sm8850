@@ -24,6 +24,9 @@ class CompilerAuditTests(unittest.TestCase):
     rcu = 'kernel/rcu/tree'
     rcu_cmd = 'kernel/rcu/.tree.o.cmd'
     rcu_flag = '-mllvm -force-attribute=rcu_read_unlock_special:noinline'
+    page = 'mm/page_alloc'
+    page_cmd = 'mm/.page_alloc.o.cmd'
+    pcp_flag = '-mllvm -force-attribute=free_pcppages_bulk:noinline'
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -50,11 +53,12 @@ class CompilerAuditTests(unittest.TestCase):
             self.save(record, self.producer(unit))
         self.save(self.syscall_cmd, self.producer(self.syscall))
         self.save(self.rcu_cmd, self.producer(self.rcu))
+        self.save(self.page_cmd, self.producer(self.page))
         self.argv = ['audit', str(self.root), self.profile, 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
 
     def producer(self, unit, extra=''):
-        if unit == self.syscall:
+        if unit in (self.syscall, self.rcu, self.page):
             extra = ('-fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true '
                      '-mllvm -improved-fs-discriminator=true -fsplit-machine-functions ' + extra)
         return (self.clang.replace(' -c ', ' ') + ' -O2 -fprofile-sample-use=prof ' + extra
@@ -63,7 +67,7 @@ class CompilerAuditTests(unittest.TestCase):
     def save(self, name, cmd):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu}
+        units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu, self.page_cmd: self.page}
         target = units[name] + '.o' if name in units else 'obj'
         path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
 
@@ -170,7 +174,7 @@ class CompilerAuditTests(unittest.TestCase):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
         MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
-        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6
+        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6 SM8850_PAGE_ALLOC_MLGO=$7
         configure_object_flags
         echo "audit:${OBJECT_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
@@ -178,11 +182,12 @@ class CompilerAuditTests(unittest.TestCase):
         (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o kernel/sched/fair.o '
                                             'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
                                             'arch/arm64/kernel/syscall.o fs/syscall.o kernel/rcu/tree.o fs/tree.o '
+                                            'mm/page_alloc.o fs/page_alloc.o '
                                             'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0'):
-            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline]
+        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0'):
+            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page]
             return subprocess.run(args, cwd=self.root, capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
@@ -200,7 +205,7 @@ class CompilerAuditTests(unittest.TestCase):
                     'fs/f2fs/namei.o:' + (flags if namei == '1' else ''),
                     'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
                     'arch/arm64/kernel/syscall.o:' + (self.syscall_flags if syscall == '1' else ''),
-                    'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:',
+                    'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:', 'mm/page_alloc.o:', 'fs/page_alloc.o:',
                     'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
                 if fair == '1':
                     extra = probe(base, fair, namei, syscall=syscall, noinline='rcu_read_unlock_special')
@@ -209,6 +214,17 @@ class CompilerAuditTests(unittest.TestCase):
                     expected[0] += ' --noinline=rcu_read_unlock_special'
                     expected[expected.index('kernel/rcu/tree.o:')] += self.rcu_flag
                     self.assertEqual(extra.stdout.splitlines(), expected)
+                    both = probe(base, fair, namei, syscall=syscall, page='1',
+                                 noinline='rcu_read_unlock_special free_pcppages_bulk')
+                    self.assertEqual(both.returncode, 0, both.stderr)
+                    expected[0] = ('audit:' + arg + ' --page-alloc-mlgo' + (' --syscall-ir-profile' if syscall == '1' else '')
+                                   + ' --noinline=rcu_read_unlock_special --noinline=free_pcppages_bulk')
+                    expected[expected.index('mm/page_alloc.o:')] += flags + ' ' + self.pcp_flag
+                    self.assertEqual(both.stdout.splitlines(), expected)
+        single = probe('1', '1', '0', noinline='free_pcppages_bulk')
+        self.assertIn('mm/page_alloc.o:' + self.pcp_flag, single.stdout.splitlines())
+        for page, names in [('1', '0'), ('1', 'rcu_read_unlock_special'), ('2', 'free_pcppages_bulk')]:
+            self.assertNotEqual(probe('1', '1', '0', noinline=names, page=page).returncode, 0)
         for bad in ('unknown', '', ' ', 'rcu_read_unlock_special:alwaysinline', 'rcu_read_unlock_special\nx',
                     'rcu_read_unlock_special rcu_read_unlock_special'):
             self.assertNotEqual(probe('1', '1', '0', noinline=bad).returncode, 0)
@@ -344,6 +360,46 @@ class CompilerAuditTests(unittest.TestCase):
             self.save('fs/.tree.o.cmd', bad)
             with self.assertRaisesRegex(SystemExit, 'misplaced function attribute'):
                 self.run_audit(*flags)
+
+    def test_page_allocator_mlgo_needs_separate_pcp_drain(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')
+        advisor = '-mllvm -regalloc-enable-advisor=release'
+        pcp = '--noinline=free_pcppages_bulk'
+        with self.assertRaisesRegex(SystemExit, 'requires separate PCP'):
+            self.run_audit('--preflight', *flags, '--page-alloc-mlgo', '--noinline=rcu_read_unlock_special')
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, advisor))
+        self.save(audit.BINDER_CMD, '; '.join(self.binder_stages()))
+        self.save(self.page_cmd, self.producer(self.page, self.pcp_flag))
+        text = ('0000000000000004 <free_unref_folios>:\n'
+                '  0000000000000244: R_AARCH64_CALL26 .text.hot.free_pcppages_bulk\n')
+        both = (*flags, '--page-alloc-mlgo', pcp)
+        with mock.patch.object(audit, 'audit_binder'), \
+                mock.patch.object(audit.subprocess, 'check_output', return_value=text) as dump:
+            self.run_audit('--preflight', *flags, pcp)
+            with self.assertRaisesRegex(SystemExit, 'MLGO advisor'):
+                self.run_audit(*both)
+            good = self.producer(self.page, advisor + ' ' + self.pcp_flag)
+            self.save(self.page_cmd, good)
+            self.run_audit(*both)
+            self.assertEqual(dump.call_args.args[0][-2:], ['--disassemble-symbols=free_unref_folios',
+                                                          self.root / 'mm/page_alloc.o'])
+            with self.assertRaisesRegex(SystemExit, 'MLGO advisor'):
+                self.run_audit('--preflight', *flags, pcp)
+            dump.return_value = text.replace('free_unref_folios', 'free_unref_page')
+            with self.assertRaisesRegex(SystemExit, 'expected one direct call'):
+                self.run_audit('--preflight', *both)
+        for bad, error in [(good.replace(self.pcp_flag, ''), 'function attribute'),
+                           (good.replace(self.pcp_flag, self.rcu_flag), 'function attribute'),
+                           (good.replace('free_pcppages_bulk', 'rmqueue_bulk'), 'function attribute'),
+                           (good.replace('-fsplit-machine-functions', ''), 'slow path flags'),
+                           (good.replace(advisor, advisor + ' ' + advisor), 'MLGO advisor'),
+                           (good.replace('-O2', '-O2 -fno-inline'), 'C producer')]:
+            self.save(self.page_cmd, bad)
+            for scope in (('--preflight',), ()):
+                with self.subTest(command=bad), self.assertRaisesRegex(SystemExit, error):
+                    self.run_audit(*scope, *both)
 
     def test_binder_final_uses_current_rustc_ir_remarks_and_profile(self):
         producer, consumer = self.binder_stages()

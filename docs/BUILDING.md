@@ -41,15 +41,20 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **Rust Binder AutoFDO 已纳入基线。** [固定参数](../.env) `RUST_BINDER_REMAP=1`，校验[九项映射](../patches/rust-binder-autofdo.map)摘要，仅向 `rust_binder_main.o` 的 rustc 传参。[命令审计](../tools/audit_compile_commands.py)核对生产与消费阶段、当次 remarks、bitcode 和原始 Profile，生成 `binder-autofdo.current.tsv`。缺项、重复应用或参数外溢即失败，不静默降级。
 
-**MLGO 寄存器分配。** 默认保持 `5fb453e3` 策略：`SM8850_SLUB_DCACHE_MLGO=1` 保留 `mm/slub.o`、`fs/dcache.o`，`SM8850_FAIR_MLGO=1` 追加 `kernel/sched/fair.o`。`SM8850_F2FS_NAMEI_MLGO=0` 仅保留实验入口，显式开启时只追加 `fs/f2fs/namei.o`，不含通用 `fs/namei.o`。预编译和最终审计都要求每个启用对象恰好一次 release advisor。
+**MLGO 寄存器分配。** 在 `5fb453e3` 的 `mm/slub.o`、`fs/dcache.o`（`SM8850_SLUB_DCACHE_MLGO=1`）及 `kernel/sched/fair.o`（`SM8850_FAIR_MLGO=1`）上，`SM8850_PAGE_ALLOC_MLGO=1` 仅追加 `mm/page_alloc.o`，必须同时分离下述 PCP 回吐。`SM8850_F2FS_NAMEI_MLGO=0` 仅保留实验入口，显式开启时只追加 `fs/f2fs/namei.o`，不含通用 `fs/namei.o`。预编译和最终审计都要求每个启用对象恰好一次 release advisor。
 
 **arm64 系统调用分发。** `SM8850_SYSCALL_IR_PROFILE=1` 仅对 `arch/arm64/kernel/syscall.o` 在 IR 阶段重匹配原始样本（`-salvage-stale-profile=true`）。LLVM 22 在寄存器分配、块布局、冷热拆分前会重载机器级样本；前两处分别用 `-disable-ra-fsprofile-loader=true`、`-disable-layout-fsprofile-loader=true`，最后一处用 `-fno-split-machine-functions` 取消该对象的拆分。保留原始 `kernel.afdo`、Profi、ExtTSP 和 Kbuild 安全选项，不给它加 MLGO。
 
 复核时用 `llvm-profdata show --sample --function=do_el0_svc "$AUTOFDO_PROFILE"` 对照内联调用链。用同一 Kbuild 命令另加 `-fbasic-block-address-map -mllvm -pgo-analysis-map=all` 生成诊断对象，确认 `llvm-objdump -dr` 的指令和重定位与普通对象一致，再以 `llvm-readobj --bb-addr-map` 对照各范围的块频率、调用点和跳转。不要把两版各自推断的热度当成相同工作量。成品用下方比较器加 `--symbols do_el0_svc do_el0_svc_compat invoke_syscall`，基线另核 `do_el0_svc.cold` 里的调用，不能把块移入主段算成新增调用。
 
-**慢路径独立编译。** `SM8850_NOINLINE` 只接受[构建脚本](../patches/build.sh)列出的函数名，以单空格分隔。每项仅给指定对象添加 `-mllvm -force-attribute=函数名:noinline`，不修改上游源码。LLVM 对未命中的名字可静默忽略，因此预编译和最终审计还检查调用者的 `R_AARCH64_CALL26`，不能只看参数或同名符号。当前 `kernel/rcu/tree.o` 要求 `__rcu_read_unlock` 直接调用 `rcu_read_unlock_special`。复验时对照 `-Rpass=sample-profile-inline -Rpass-missed=inline`、成品调用点及栈操作；新旧函数集合可能不同，不能把拆出的工作当作消失。
+**慢路径独立编译。** `SM8850_NOINLINE` 只接受[构建脚本](../patches/build.sh)列出的函数名，以单空格分隔。每项仅给指定对象添加 `-mllvm -force-attribute=函数名:noinline`，不修改上游源码。LLVM 对未命中的名字可静默忽略，因此预编译和最终审计还检查调用者的 `R_AARCH64_CALL26`，不能只看参数或同名符号。复验时对照 `-Rpass=sample-profile-inline -Rpass-missed=inline`、成品调用点及栈操作。
 
-**回退。** 移除单项函数名即可撤销该项，空清单写 `0`。将 `SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE` 同时设为 `0` 回到三对象基线；要只留 Binder 映射，再逆序关闭 MLGO。
+| 对象 | 必须保留的直接调用 | 核算边界 |
+|---|---|---|
+| `kernel/rcu/tree.o` | `__rcu_read_unlock` → `rcu_read_unlock_special` | 区分嵌套、最外层及延后上报，特殊退出计入两层栈帧。 |
+| `mm/page_alloc.o` | `free_unref_folios` → `free_pcppages_bulk` | 区分本来就独立的回吐与原内联副本。按实际块数、合并层数和空列表数计算，单列持锁区间；不拆补库。 |
+
+**回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭本批 MLGO 扩展、`SM8850_NOINLINE` 和 `SM8850_SYSCALL_IR_PROFILE` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
 
 **C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认只相差目标参数（例如 MLGO 仅多一次 `-mllvm -regalloc-enable-advisor=release`；已有固定属性或 advisor 均标 `mixed`，不作空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
 

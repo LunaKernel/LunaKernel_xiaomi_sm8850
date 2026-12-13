@@ -60,12 +60,14 @@ def llvm_arguments(args, tool):
 
 FAIR_CMD = 'kernel/sched/.fair.o.cmd'
 F2FS_NAMEI_CMD = 'fs/f2fs/.namei.o.cmd'
+PAGE_ALLOC_CMD = 'mm/.page_alloc.o.cmd'
 MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache',
-              FAIR_CMD: 'kernel/sched/fair', F2FS_NAMEI_CMD: 'fs/f2fs/namei'}
+              FAIR_CMD: 'kernel/sched/fair', F2FS_NAMEI_CMD: 'fs/f2fs/namei', PAGE_ALLOC_CMD: 'mm/page_alloc'}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 SYSCALL_CMD = 'arch/arm64/kernel/.syscall.o.cmd'
 IR_OPTIONS = ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
-NOINLINE = {'rcu_read_unlock_special': ('kernel/rcu/tree', '__rcu_read_unlock')}
+NOINLINE = {'rcu_read_unlock_special': ('kernel/rcu/tree', '__rcu_read_unlock'),
+            'free_pcppages_bulk': (MLGO_UNITS[PAGE_ALLOC_CMD], 'free_unref_folios')}
 OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall',
                 'kernel/rcu/.tree.o.cmd': 'kernel/rcu/tree'}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
@@ -82,17 +84,18 @@ def check_object_flags(mlgo, syscall, noinline, relative, wrappers, tool, args, 
                 ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
     if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
         return 'missing, duplicate or misplaced MLGO advisor'
-    if relative == SYSCALL_CMD:
-        # Kbuild 先加 split，只有这个对象可以在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
+    if relative == SYSCALL_CMD or overrides:
+        # Kbuild 先加 split，只有 syscall.o 可以在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
         split = ['-fsplit-machine-functions']
-        expected = [*common_llvm, '-enable-fs-discriminator=true', '-improved-fs-discriminator=true']
-        if syscall:
+        expected = [*common_llvm, '-enable-fs-discriminator=true', '-improved-fs-discriminator=true',
+                    *advisors, *overrides]
+        if relative == SYSCALL_CMD and syscall:
             split.append('-fno-split-machine-functions')
             expected.extend('-' + opt + '=true' for opt in IR_OPTIONS)
         actual = [a for a in args if a in ('-fsplit-machine-functions', '-fno-split-machine-functions')]
         if (llvm != expected or actual != split
                 or '-fdebug-info-for-profiling' not in args or '-fno-debug-info-for-profiling' in args):
-            return 'invalid syscall IR profile flags'
+            return 'invalid syscall IR profile flags' if relative == SYSCALL_CMD else 'invalid slow path flags'
     elif ('-fno-split-machine-functions' in args
           or any(flag.lstrip('-').partition('=')[0] in IR_OPTIONS for flag in llvm)):
         return 'misplaced syscall IR profile flags'
@@ -235,6 +238,11 @@ def main():
     syscall = scope[-1:] == ['--syscall-ir-profile']
     if syscall:
         scope.pop()
+    page_alloc = scope[-1:] == ['--page-alloc-mlgo']
+    if page_alloc:
+        if 'free_pcppages_bulk' not in noinline:
+            raise SystemExit('page allocator MLGO requires separate PCP drain')
+        scope.pop()
     f2fs_namei = scope[-1:] == ['--f2fs-namei-mlgo']
     if f2fs_namei:
         scope.pop()
@@ -309,7 +317,7 @@ def main():
                 target = last(args, '--target=').removeprefix('--target=') or 'host'
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
-                enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei}.get(relative, mlgo)
+                enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei, PAGE_ALLOC_CMD: page_alloc}.get(relative, mlgo)
                 issue = check_object_flags(enabled, syscall, noinline, relative, tokens[:compiler], tool, args, llvm,
                                            profile, common_llvm)
                 if issue:
