@@ -109,6 +109,7 @@ configure_object_flags() {
     local namei=${SM8850_F2FS_NAMEI_MLGO:?缺少 F2FS namei MLGO 开关}
     local page=${SM8850_PAGE_ALLOC_MLGO:?缺少页分配 MLGO 开关}
     local dput=${SM8850_DPUT_COMPACT:?缺少 dput 紧凑编译开关}
+    local migrate=${SM8850_MIGRATE_COMPACT:?缺少 migrate_enable 紧凑编译开关}
     local syscall=${SM8850_SYSCALL_IR_PROFILE:?缺少 arm64 syscall 样本开关}
     local -a noinline=()
     OBJECT_AUDIT_ARGS=()
@@ -129,6 +130,10 @@ configure_object_flags() {
     case "${dput}:${fair}" in
         0:*|1:1) ;;
         *) die "dput 紧凑编译开关只能为 0 或 1，启用须叠加在 fair 基线上" ;;
+    esac
+    case "${migrate}:${fair}" in
+        0:*|1:1) ;;
+        *) die "migrate_enable 紧凑编译开关只能为 0 或 1，启用须叠加在 fair 基线上" ;;
     esac
     case "${base}:${fair}:${namei}" in
         0:0:0) return 0 ;;
@@ -162,6 +167,11 @@ configure_object_flags() {
         flags+=' $(if $(filter fs/dcache.o,$@),-mllvm -force-attribute=dput:minsize -mno-global-merge'
         flags+=' -mllvm -force-attribute=__preempt_count_dec_and_test:alwaysinline)'
         OBJECT_AUDIT_ARGS+=(--dput-compact)
+    fi
+    if [ "${migrate}" = 1 ]; then
+        # 只调整调用者，不强制其他修改亲和性的路径也放弃内联。
+        flags+=' $(if $(filter kernel/sched/core.o,$@),-mllvm -force-attribute=migrate_enable:optsize)'
+        OBJECT_AUDIT_ARGS+=(--migrate-compact)
     fi
     for name in "${noinline[@]}"; do
         case "${name}" in
@@ -1999,7 +2009,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o mm/page_alloc.o mm/slub.o \
+    kernel/sched/core.o kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o mm/page_alloc.o mm/slub.o \
     fs/f2fs/node.o fs/f2fs/namei.o fs/dcache.o arch/arm64/kernel/syscall.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight
 cp -f "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" \

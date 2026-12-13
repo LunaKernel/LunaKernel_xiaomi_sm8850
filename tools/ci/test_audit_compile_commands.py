@@ -29,6 +29,7 @@ class CompilerAuditTests(unittest.TestCase):
     pcp_flag = '-mllvm -force-attribute=free_pcppages_bulk:noinline'
     compact = ('-mllvm -force-attribute=dput:minsize -mno-global-merge '
                '-mllvm -force-attribute=__preempt_count_dec_and_test:alwaysinline')
+    migrate_flag = '-mllvm -force-attribute=migrate_enable:optsize'
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -56,11 +57,12 @@ class CompilerAuditTests(unittest.TestCase):
         self.save(self.syscall_cmd, self.producer(self.syscall))
         self.save(self.rcu_cmd, self.producer(self.rcu))
         self.save(self.page_cmd, self.producer(self.page))
+        self.save(audit.SCHED_CMD, self.producer('kernel/sched/core'))
         self.argv = ['audit', str(self.root), self.profile, 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
 
     def producer(self, unit, extra=''):
-        if unit in (self.syscall, self.rcu, self.page, 'fs/dcache'):
+        if unit in (self.syscall, self.rcu, self.page, 'fs/dcache', 'kernel/sched/core'):
             extra = ('-fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true '
                      '-mllvm -improved-fs-discriminator=true -fsplit-machine-functions ' + extra)
         return (self.clang.replace(' -c ', ' ') + ' -O2 -fprofile-sample-use=prof ' + extra
@@ -70,7 +72,7 @@ class CompilerAuditTests(unittest.TestCase):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu,
-                 self.page_cmd: self.page, audit.BINDER_CMD: audit.BINDER_UNIT}
+                  self.page_cmd: self.page, audit.SCHED_CMD: 'kernel/sched/core', audit.BINDER_CMD: audit.BINDER_UNIT}
         target = units[name] + '.o' if name in units else 'obj'
         path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
 
@@ -221,7 +223,8 @@ class CompilerAuditTests(unittest.TestCase):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
         MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
-        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6 SM8850_PAGE_ALLOC_MLGO=$7 SM8850_DPUT_COMPACT=$8
+        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6 SM8850_PAGE_ALLOC_MLGO=$7
+        SM8850_DPUT_COMPACT=$8 SM8850_MIGRATE_COMPACT=$9
         configure_object_flags
         echo "audit:${OBJECT_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
@@ -230,11 +233,11 @@ class CompilerAuditTests(unittest.TestCase):
                                             'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
                                             'arch/arm64/kernel/syscall.o fs/syscall.o kernel/rcu/tree.o fs/tree.o '
                                             'mm/page_alloc.o fs/page_alloc.o '
-                                            'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
+                                            'kernel/sched/core.o fs/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0', dput='0'):
-            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page, dput]
+        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0', dput='0', migrate='0'):
+            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page, dput, migrate]
             return subprocess.run(args, cwd=self.root, capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
@@ -253,7 +256,7 @@ class CompilerAuditTests(unittest.TestCase):
                     'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
                     'arch/arm64/kernel/syscall.o:' + (self.syscall_flags if syscall == '1' else ''),
                     'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:', 'mm/page_alloc.o:', 'fs/page_alloc.o:',
-                    'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
+                    'kernel/sched/core.o:', 'fs/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
                 if fair == '1':
                     extra = probe(base, fair, namei, syscall=syscall, noinline='rcu_read_unlock_special')
                     self.assertEqual(extra.returncode, 0, extra.stderr)
@@ -274,8 +277,15 @@ class CompilerAuditTests(unittest.TestCase):
                     expected[0] = expected[0].replace(' --noinline=', ' --dput-compact --noinline=', 1)
                     expected[expected.index('fs/dcache.o:' + flags)] += ' ' + self.compact
                     self.assertEqual(compact.stdout.splitlines(), expected)
-        for fair, dput in [('0', '1'), ('1', ''), ('1', '2')]:
-            self.assertNotEqual(probe('1', fair, '0', dput=dput).returncode, 0)
+                    migrate = probe(base, fair, namei, syscall=syscall, page='1', dput='1', migrate='1',
+                                    noinline='rcu_read_unlock_special free_pcppages_bulk')
+                    self.assertEqual(migrate.returncode, 0, migrate.stderr)
+                    expected[0] = expected[0].replace(' --noinline=', ' --migrate-compact --noinline=', 1)
+                    expected[expected.index('kernel/sched/core.o:')] += self.migrate_flag
+                    self.assertEqual(migrate.stdout.splitlines(), expected)
+        for fair, switch in [('0', '1'), ('1', ''), ('1', '2')]:
+            self.assertNotEqual(probe('1', fair, '0', dput=switch).returncode, 0)
+            self.assertNotEqual(probe('1', fair, '0', migrate=switch).returncode, 0)
         single = probe('1', '1', '0', noinline='free_pcppages_bulk')
         self.assertIn('mm/page_alloc.o:' + self.pcp_flag, single.stdout.splitlines())
         for page, names in [('1', '0'), ('1', 'rcu_read_unlock_special'), ('2', 'free_pcppages_bulk')]:
@@ -458,6 +468,43 @@ class CompilerAuditTests(unittest.TestCase):
         self.save('mm/.slub.o.cmd', self.producer('mm/slub', advisor + ' -mno-global-merge'))
         with self.assertRaisesRegex(SystemExit, 'misplaced global merge'):
             self.run_audit('--preflight', *flags)
+
+    def test_migrate_compact_targets_only_the_scheduler_exit(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--migrate-compact')
+        with self.assertRaisesRegex(SystemExit, 'requires fair'):
+            self.run_audit('--preflight', *flags[:2], flags[-1])
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
+        self.save(audit.BINDER_CMD, '; '.join(self.binder_stages()))
+        good = self.producer('kernel/sched/core', self.migrate_flag)
+        self.save(audit.SCHED_CMD, good)
+        with self.assertRaisesRegex(SystemExit, 'function attribute'):
+            self.run_audit('--preflight', *flags[:-1])
+        asm = ('0000000000000004 <migrate_enable>:\n    8: d10103ff  sub sp, sp, #64\n'
+               '  c8: R_AARCH64_CALL26 __set_cpus_allowed_ptr\n  d4: R_AARCH64_CALL26 preempt_schedule\n')
+        with mock.patch.object(audit, 'audit_binder'), \
+                mock.patch.object(audit.subprocess, 'check_output', return_value=asm) as dump:
+            self.run_audit('--preflight', *flags)
+            self.run_audit(*flags)
+            self.assertEqual(dump.call_count, 2)
+            self.assertEqual(dump.call_args.args[0][-2:], ['--disassemble-symbols=migrate_enable',
+                                                          self.root / 'kernel/sched/core.o'])
+            for bad in (asm.replace('#64', '#96'), asm.replace('ptr', 'ptr_locked'),
+                        asm.replace('CALL26', 'JUMP26'), asm.replace('preempt_schedule', '__set_cpus_allowed_ptr')):
+                dump.return_value = bad
+                with self.assertRaisesRegex(SystemExit, 'expected compact migrate_enable'):
+                    self.run_audit('--preflight', *flags)
+        for opt in ['', self.migrate_flag + ' ' + self.migrate_flag, self.migrate_flag.replace('enable', 'disable'),
+                    self.migrate_flag.replace('optsize', 'minsize'), '-mllvm -force-attribute=__set_cpus_allowed_ptr:noinline']:
+            self.save(audit.SCHED_CMD, self.producer('kernel/sched/core', opt))
+            for scope in (('--preflight',), ()):
+                with self.subTest(opt=opt), self.assertRaisesRegex(SystemExit, 'function attribute'):
+                    self.run_audit(*scope, *flags)
+        self.save(audit.SCHED_CMD, good)
+        self.save('fs/.core.o.cmd', self.producer('fs/core', self.migrate_flag))
+        with self.assertRaisesRegex(SystemExit, 'misplaced function attribute'):
+            self.run_audit(*flags)
 
     def test_page_allocator_mlgo_needs_separate_pcp_drain(self):
         flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')

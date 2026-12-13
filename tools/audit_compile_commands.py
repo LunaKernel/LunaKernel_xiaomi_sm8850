@@ -69,10 +69,12 @@ MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', DCACHE_CMD: 'fs/dcache',
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 SYSCALL_CMD = 'arch/arm64/kernel/.syscall.o.cmd'
 RCU_CMD = 'kernel/rcu/.tree.o.cmd'
+SCHED_CMD = 'kernel/sched/.core.o.cmd'
 IR_OPTIONS = ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
 NOINLINE = {'rcu_read_unlock_special': (RCU_CMD, '__rcu_read_unlock'),
             'free_pcppages_bulk': (PAGE_ALLOC_CMD, 'free_unref_folios')}
-OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall', RCU_CMD: 'kernel/rcu/tree'}
+OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall', RCU_CMD: 'kernel/rcu/tree',
+                SCHED_CMD: 'kernel/sched/core'}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
 BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
@@ -149,16 +151,18 @@ def audit_noinline(root, toolchain, name):
         raise SystemExit(f'{unit}.o: expected one direct call from {caller} to {name}')
 
 
-def audit_dput(root, toolchain):
+def audit_compact(root, toolchain, cmd, name, frame, required_calls):
     # 只核对本策略依赖的帧和调用边，不固定指令地址或整个函数的字节。
+    obj = OBJECT_UNITS[cmd] + '.o'
     text = subprocess.check_output([pathlib.Path(toolchain) / 'bin/llvm-objdump', '-tdr', '--no-print-imm-hex',
-                                    '--disassemble-symbols=dput', root / 'fs/dcache.o'], text=True, timeout=30)
+                                    '--disassemble-symbols=' + name, root / obj], text=True, timeout=30)
     frames = re.findall(r'\bstp\s+x29, x30, \[sp, #-(\d+)\]!', text)
+    frames += re.findall(r'\bsub\s+sp, sp, #(\d+)\b', text)
     calls = re.findall(r'^\s*[0-9a-f]+:\s+R_AARCH64_CALL26[ \t]+(\S+)[ \t]*$', text, re.M)
-    if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != ['dput'] or frames != ['48']
-            or calls.count('lockref_put_return') != 1 or calls.count('lockref_mark_dead') != 1
-            or '__preempt_count_dec_and_test' in text):
-        raise SystemExit('fs/dcache.o: expected compact dput with inline preemption check and destruction')
+    if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != [name] or frames != [str(frame)]
+            or any(calls.count(target) != 1 for target in required_calls)
+            or (cmd == DCACHE_CMD and '__preempt_count_dec_and_test' in text)):
+        raise SystemExit(f'{obj}: expected compact {name} with {frame}-byte frame and calls to {required_calls}')
 
 
 def audit_thread_creation(root, toolchain):
@@ -272,6 +276,9 @@ def main():
         if name not in NOINLINE or name in noinline:
             raise SystemExit('unknown or duplicate noinline function')
         noinline.append(name)
+    migrate = scope[-1:] == ['--migrate-compact']
+    if migrate:
+        scope.pop()
     dput = scope[-1:] == ['--dput-compact']
     if dput:
         scope.pop()
@@ -293,6 +300,8 @@ def main():
         raise SystemExit('syscall IR profile requires fair MLGO')
     if dput and not fair:
         raise SystemExit('compact dput requires fair MLGO')
+    if migrate and not fair:
+        raise SystemExit('compact migrate_enable requires fair MLGO')
     if f2fs_namei and not fair:
         raise SystemExit('F2FS namei MLGO requires fair MLGO')
     if fair:
@@ -327,6 +336,8 @@ def main():
         attributes[BINDER_CMD, 'rustc'] = [THREAD_NEW + ':cold']
     if dput:
         attributes[DCACHE_CMD, 'clang'] = ['dput:minsize', '__preempt_count_dec_and_test:alwaysinline']
+    if migrate:
+        attributes[SCHED_CMD, 'clang'] = ['migrate_enable:optsize']
     rows, issues = [], []
     counts = collections.Counter()
     required = {
@@ -476,7 +487,9 @@ def main():
     for name in noinline:
         audit_noinline(root, toolchain, name)
     if dput:
-        audit_dput(root, toolchain)
+        audit_compact(root, toolchain, DCACHE_CMD, 'dput', 48, ('lockref_put_return', 'lockref_mark_dead'))
+    if migrate:
+        audit_compact(root, toolchain, SCHED_CMD, 'migrate_enable', 64, ('__set_cpus_allowed_ptr', 'preempt_schedule'))
     if binder and not scope:
         try:
             audit_binder(root, toolchain, profile, audit_dir)
