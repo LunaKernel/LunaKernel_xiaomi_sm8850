@@ -73,12 +73,15 @@ SCHED_CMD = 'kernel/sched/.core.o.cmd'
 FS_LOADERS = ('disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
 IR_OPTIONS = ('salvage-stale-profile', *FS_LOADERS)
 LSE_LAYOUT = {'mutex': {'mutex_lock': 'casa', 'mutex_unlock': 'casl'},
-              'rwsem': {'down_read_trylock': 'casa', 'down_write': 'casa', 'up_read': 'ldaddl', 'up_write': 'ldaddl'}}
-LSE_CMDS = {name: f'kernel/locking/.{name}.o.cmd' for name in LSE_LAYOUT}
+              'rwsem': {'down_read_trylock': 'casa', 'down_write': 'casa', 'up_read': 'ldaddl', 'up_write': 'ldaddl'},
+              'lockref': {'lockref_get': 'cas', 'lockref_get_not_dead': 'cas', 'lockref_get_not_zero': 'cas',
+                          'lockref_put_return': 'cas'}}
+LSE_DIRS = {name: 'lib' if name == 'lockref' else 'kernel/locking' for name in LSE_LAYOUT}
+LSE_CMDS = {name: f'{directory}/.{name}.o.cmd' for name, directory in LSE_DIRS.items()}
 NOINLINE = {'rcu_read_unlock_special': (RCU_CMD, '__rcu_read_unlock'),
             'free_pcppages_bulk': (PAGE_ALLOC_CMD, 'free_unref_folios')}
 OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall', RCU_CMD: 'kernel/rcu/tree',
-                SCHED_CMD: 'kernel/sched/core', **{cmd: 'kernel/locking/' + name for name, cmd in LSE_CMDS.items()}}
+                SCHED_CMD: 'kernel/sched/core', **{cmd: f'{LSE_DIRS[name]}/{name}' for name, cmd in LSE_CMDS.items()}}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
 BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
@@ -102,12 +105,12 @@ def check_object_flags(mlgo, ir_options, attributes, relative, wrappers, tool, a
     if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
         return 'missing, duplicate or misplaced MLGO advisor'
     if relative in ir_options or (unit and overrides):
-        # Kbuild 先加 split，只有 syscall.o 可以在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
+        # Kbuild 先加 split，仅允许指定对象在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
         split = ['-fsplit-machine-functions']
         expected = [*common_llvm, '-enable-fs-discriminator=true', '-improved-fs-discriminator=true',
                     *advisors, *overrides]
         options = ir_options.get(relative, ())
-        if relative == SYSCALL_CMD and options:
+        if options and relative in (SYSCALL_CMD, LSE_CMDS['lockref']):
             split.append('-fno-split-machine-functions')
         expected.extend('-' + opt + '=true' for opt in options)
         actual = [a for a in args if a in ('-fsplit-machine-functions', '-fno-split-machine-functions')]
@@ -170,8 +173,10 @@ def audit_lse_layout(root, toolchain, name):
     for symbol, body in zip(parts[1::2], parts[2::2]):
         ops = re.findall(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+([\w.]+)', body, re.M)
         atom = targets[symbol]
-        load, store = ('ldaxr', 'stxr') if atom == 'casa' else ('ldxr', 'stlxr')
-        end = ops.index('retaa') if 'retaa' in ops else 0
+        load = 'ldaxr' if atom == 'casa' else 'ldxr'
+        store = 'stxr' if atom in ('cas', 'casa') else 'stlxr'
+        ret = 'ret' if symbol == 'lockref_put_return' else 'retaa'
+        end = ops.index(ret) if ret in ops else 0
         fast, fallback = ops[:end], ops[end:]
         if (fast.count('b') != 1 or fast.count(atom) != 1 or fast.index('b') > fast.index(atom)
                 or load not in fallback or store not in fallback or fallback.index(load) > fallback.index(store)):

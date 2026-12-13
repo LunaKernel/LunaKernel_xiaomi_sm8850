@@ -32,7 +32,11 @@ class CompilerAuditTests(unittest.TestCase):
     migrate_flag = '-mllvm -force-attribute=migrate_enable:optsize'
     lse_flags = '-mllvm -disable-ra-fsprofile-loader=true -mllvm -disable-layout-fsprofile-loader=true'
     lock_units = {'kernel/locking/.mutex.o.cmd': 'kernel/locking/mutex',
-                  'kernel/locking/.rwsem.o.cmd': 'kernel/locking/rwsem'}
+                  'kernel/locking/.rwsem.o.cmd': 'kernel/locking/rwsem',
+                  'lib/.lockref.o.cmd': 'lib/lockref'}
+
+    def layout_flags(self, unit):
+        return ('-fno-split-machine-functions ' if unit == 'lib/lockref' else '') + self.lse_flags
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -238,7 +242,7 @@ class CompilerAuditTests(unittest.TestCase):
                                             'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
                                             'arch/arm64/kernel/syscall.o fs/syscall.o kernel/rcu/tree.o fs/tree.o '
                                             'mm/page_alloc.o fs/page_alloc.o kernel/locking/mutex.o fs/mutex.o '
-                                            'kernel/locking/rwsem.o fs/rwsem.o '
+                                            'kernel/locking/rwsem.o fs/rwsem.o lib/lockref.o fs/lockref.o '
                                             'kernel/sched/core.o fs/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
@@ -265,7 +269,7 @@ class CompilerAuditTests(unittest.TestCase):
                     'arch/arm64/kernel/syscall.o:' + (self.syscall_flags if syscall == '1' else ''),
                     'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:', 'mm/page_alloc.o:', 'fs/page_alloc.o:',
                     'kernel/locking/mutex.o:', 'fs/mutex.o:',
-                    'kernel/locking/rwsem.o:', 'fs/rwsem.o:',
+                    'kernel/locking/rwsem.o:', 'fs/rwsem.o:', 'lib/lockref.o:', 'fs/lockref.o:',
                     'kernel/sched/core.o:', 'fs/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
                 if fair == '1':
                     extra = probe(base, fair, namei, syscall=syscall, noinline='rcu_read_unlock_special')
@@ -293,19 +297,20 @@ class CompilerAuditTests(unittest.TestCase):
                     expected[0] = expected[0].replace(' --noinline=', ' --migrate-compact --noinline=', 1)
                     expected[expected.index('kernel/sched/core.o:')] += self.migrate_flag
                     self.assertEqual(migrate.stdout.splitlines(), expected)
-                    locks = probe(base, fair, namei, syscall=syscall, page='1', dput='1', migrate='1', lse='mutex rwsem',
+                    locks = probe(base, fair, namei, syscall=syscall, page='1', dput='1', migrate='1',
+                                  lse='mutex rwsem lockref',
                                   noinline='rcu_read_unlock_special free_pcppages_bulk')
                     self.assertEqual(locks.returncode, 0, locks.stderr)
                     for unit in self.lock_units.values():
                         lock_arg = ' --lse-layout=' + Path(unit).name
                         expected[0] = expected[0].replace(' --noinline=', lock_arg + ' --noinline=', 1)
-                        expected[expected.index(unit + '.o:')] += self.lse_flags
+                        expected[expected.index(unit + '.o:')] += self.layout_flags(unit)
                     self.assertEqual(locks.stdout.splitlines(), expected)
         for unit in self.lock_units.values():
             single = probe('1', '1', '0', lse=Path(unit).name)
             self.assertEqual(single.returncode, 0, single.stderr)
             self.assertEqual([s for s in single.stdout.splitlines() if 'fsprofile-loader' in s],
-                             [unit + '.o:' + self.lse_flags])
+                             [unit + '.o:' + self.layout_flags(unit)])
         for bad in ('', ' ', 'unknown', 'mutex ', 'mutex mutex', 'mutex\nx', 'kernel/locking/mutex.o'):
             self.assertNotEqual(probe('1', '1', '0', lse=bad).returncode, 0)
         self.assertNotEqual(probe('1', '0', '0', lse='mutex').returncode, 0)
@@ -583,7 +588,7 @@ class CompilerAuditTests(unittest.TestCase):
         for record, unit in self.lock_units.items():
             name = Path(unit).name
             option = '--lse-layout=' + name
-            cmd = self.producer(unit, self.lse_flags)
+            cmd = self.producer(unit, self.layout_flags(unit))
             self.save(record, cmd)
             with mock.patch.object(audit, 'audit_lse_layout') as check:
                 self.run_audit('--preflight', *flags, option)
@@ -594,6 +599,28 @@ class CompilerAuditTests(unittest.TestCase):
             self.save(record, self.producer(unit))
             with self.assertRaisesRegex(SystemExit, 'invalid LSE layout flags'):
                 self.run_audit('--preflight', *flags, option)
+
+    def test_lockref_keeps_success_in_line_with_relaxed_atomics(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--lse-layout=lockref')
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
+        for invalid in (self.lse_flags, self.syscall_flags, self.layout_flags('lib/lockref') + ' -fsplit-machine-functions'):
+            self.save('lib/.lockref.o.cmd', self.producer('lib/lockref', invalid))
+            with self.assertRaisesRegex(SystemExit, 'LSE layout flags'):
+                self.run_audit('--preflight', *flags)
+        self.save('lib/.lockref.o.cmd', self.producer('lib/lockref', self.layout_flags('lib/lockref')))
+        asm = ''.join(f'0004 <lockref_{name}>:\n  8: 1400000d b 0x3c\n  c: c8ab7c0c cas x11, x12, [x0]\n'
+                      f'  20: {ret}\n  3c: c85f7c0b ldxr x11, [x0]\n  48: c80d7c0c stxr w13, x12, [x0]\n'
+                      for name, ret in [('get', 'd65f0bff retaa'), ('get_not_zero', 'd65f0bff retaa'),
+                                        ('get_not_dead', 'd65f0bff retaa'), ('put_return', 'd65f03c0 ret')])
+        with mock.patch.object(audit.subprocess, 'check_output', return_value=asm) as dump:
+            self.run_audit('--preflight', *flags)
+            self.assertEqual(dump.call_args.args[0][-1], self.root / 'lib/lockref.o')
+            for bad in (asm.replace(' cas ', ' casa ', 1), asm.replace('stxr', 'stlxr'), asm.replace('ret\n', 'nop\n')):
+                dump.return_value = bad
+                with self.assertRaisesRegex(SystemExit, 'LL/SC'):
+                    self.run_audit('--preflight', *flags)
 
     def test_page_allocator_mlgo_needs_separate_pcp_drain(self):
         flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')

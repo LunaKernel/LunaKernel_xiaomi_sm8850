@@ -178,14 +178,19 @@ configure_object_flags() {
         flags+=' $(if $(filter kernel/sched/core.o,$@),-mllvm -force-attribute=migrate_enable:optsize)'
         OBJECT_AUDIT_ARGS+=(--migrate-compact)
     fi
-    # 只跳过布局前的两次机器样本重载，保留 IR 样本、冷热拆分和 LL/SC 回退。
+    # 保留 IR 样本和 LL/SC 回退。仅 lockref 的成功路径还会被拆到冷段。
     for name in "${lse[@]}"; do
         case "${name}" in
             mutex|rwsem) target=kernel/locking/${name}.o ;;
+            lockref) target=lib/lockref.o ;;
             *) die "不支持的 LSE 布局对象: ${name}" ;;
         esac
         [[ " ${OBJECT_AUDIT_ARGS[*]} " != *" --lse-layout=${name} "* ]] || die "重复的 LSE 布局对象: ${name}"
-        flags+=' $(if $(filter '"${target}"',$@),-mllvm -disable-ra-fsprofile-loader=true'
+        flags+=' $(if $(filter '"${target}"',$@),'
+        if [ "${name}" = lockref ]; then
+            flags+='-fno-split-machine-functions '
+        fi
+        flags+='-mllvm -disable-ra-fsprofile-loader=true'
         flags+=' -mllvm -disable-layout-fsprofile-loader=true)'
         OBJECT_AUDIT_ARGS+=("--lse-layout=${name}")
     done
@@ -2025,7 +2030,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/locking/mutex.o kernel/locking/rwsem.o \
+    kernel/locking/mutex.o kernel/locking/rwsem.o lib/lockref.o \
     kernel/sched/core.o kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o mm/page_alloc.o mm/slub.o \
     fs/f2fs/node.o fs/f2fs/namei.o fs/dcache.o arch/arm64/kernel/syscall.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight
