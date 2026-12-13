@@ -59,9 +59,7 @@ def llvm_arguments(args, tool):
 
 
 FAIR_CMD = 'kernel/sched/.fair.o.cmd'
-RWSEM_CMD = 'kernel/locking/.rwsem.o.cmd'
-MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache',
-              FAIR_CMD: 'kernel/sched/fair', RWSEM_CMD: 'kernel/locking/rwsem'}
+MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache', FAIR_CMD: 'kernel/sched/fair'}
 MLGO_OUTPUTS = {unit + '.o' for unit in MLGO_UNITS.values()}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 
@@ -187,12 +185,7 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
-    rwsem = scope[-1:] == ['--rwsem-mlgo']
-    if rwsem:
-        scope.pop()
     fair = scope[-1:] == ['--fair-mlgo']
-    if rwsem and not fair:
-        raise SystemExit('rwsem MLGO requires fair MLGO')
     if fair:
         scope.pop()
     mlgo = scope[-1:] == ['--slub-dcache-mlgo']
@@ -221,11 +214,6 @@ def main():
         ('rust/.kernel.o.cmd', 'rustc'),
         ('rust/.kernel.o.cmd', 'clang-bitcode'),
     }
-    enabled_units = set(MLGO_UNITS) if mlgo else set()
-    if not fair:
-        enabled_units.discard(FAIR_CMD)
-    if not rwsem:
-        enabled_units.discard(RWSEM_CMD)
     required.update((path, 'clang-c') for path in MLGO_UNITS)
     # Fixed Kbuild paths deliberately compiled without AutoFDO. Bitcode has
     # already received the profile in its Rust/C producer, before llvm-link.
@@ -261,7 +249,7 @@ def main():
                 target = last(args, '--target=').removeprefix('--target=') or 'host'
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
-                enabled = relative in enabled_units
+                enabled = fair if relative == FAIR_CMD else mlgo
                 issue = check_mlgo(enabled, relative, tokens[:compiler], tool, args, llvm, profile)
                 if issue:
                     issues.append(relative + ': ' + issue)
