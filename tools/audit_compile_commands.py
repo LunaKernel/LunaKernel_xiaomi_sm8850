@@ -72,7 +72,8 @@ RCU_CMD = 'kernel/rcu/.tree.o.cmd'
 SCHED_CMD = 'kernel/sched/.core.o.cmd'
 FS_LOADERS = ('disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
 IR_OPTIONS = ('salvage-stale-profile', *FS_LOADERS)
-LSE_LAYOUT = {'mutex': {'mutex_lock': 'casa', 'mutex_unlock': 'casl'}}
+LSE_LAYOUT = {'mutex': {'mutex_lock': 'casa', 'mutex_unlock': 'casl'},
+              'rwsem': {'down_read_trylock': 'casa', 'down_write': 'casa', 'up_read': 'ldaddl', 'up_write': 'ldaddl'}}
 LSE_CMDS = {name: f'kernel/locking/.{name}.o.cmd' for name in LSE_LAYOUT}
 NOINLINE = {'rcu_read_unlock_special': (RCU_CMD, '__rcu_read_unlock'),
             'free_pcppages_bulk': (PAGE_ALLOC_CMD, 'free_unref_folios')}

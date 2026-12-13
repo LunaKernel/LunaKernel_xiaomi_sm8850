@@ -181,7 +181,7 @@ configure_object_flags() {
     # 只跳过布局前的两次机器样本重载，保留 IR 样本、冷热拆分和 LL/SC 回退。
     for name in "${lse[@]}"; do
         case "${name}" in
-            mutex) target=kernel/locking/mutex.o ;;
+            mutex|rwsem) target=kernel/locking/${name}.o ;;
             *) die "不支持的 LSE 布局对象: ${name}" ;;
         esac
         [[ " ${OBJECT_AUDIT_ARGS[*]} " != *" --lse-layout=${name} "* ]] || die "重复的 LSE 布局对象: ${name}"
@@ -2025,7 +2025,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/locking/mutex.o \
+    kernel/locking/mutex.o kernel/locking/rwsem.o \
     kernel/sched/core.o kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o mm/page_alloc.o mm/slub.o \
     fs/f2fs/node.o fs/f2fs/namei.o fs/dcache.o arch/arm64/kernel/syscall.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight

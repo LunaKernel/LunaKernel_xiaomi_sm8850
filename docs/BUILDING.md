@@ -60,7 +60,7 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **恢复任务迁移。** `SM8850_MIGRATE_COMPACT=1` 只给 `kernel/sched/core.o` 加 `migrate_enable:optsize`，不对整个调度核心做尺寸优化。两阶段都核对 64 B 帧以及到 `__set_cpus_allowed_ptr`、`preempt_schedule` 的直接调用。复核时计入亲和性恢复包装器，比较其他亲和性设置入口和 vendor hook；不把整个被调函数标为 `noinline`。
 
-**锁的 LSE 布局。** `SM8850_LSE_LAYOUT='mutex'` 仅对列出的 `kernel/locking/` 对象跳过寄存器分配和块布局前的机器样本重载，两项缺一不可。与 syscall 不同，不重匹配 IR，不撤销 Kbuild 的冷热拆分。拆分前仍会重载，最终块权重不能倒推布局时的权重。两阶段检查实际编译参数及 `mutex_lock`、`mutex_unlock` 中 LSE 与 LL/SC 的先后。复核成品时，按 `__alt_instructions` 中指向 `alt_cb_patch_nops` 的 LSE 记录把对应的 `b` 视作 `nop`，并保留未替换对照；另查 vendor 静态键和竞争慢路径。
+**锁的 LSE 布局。** `SM8850_LSE_LAYOUT='mutex rwsem'` 按对象名独立启停，只跳过寄存器分配和块布局前的机器样本重载，两项缺一不可。与 syscall 不同，不重匹配 IR，不撤销 Kbuild 的冷热拆分。拆分前仍会重载，最终块权重不能倒推布局时的权重。两阶段检查实际参数及 `mutex_lock`、`mutex_unlock`、`down_read_trylock`、`down_write`、`up_read`、`up_write` 的 LSE 与 LL/SC 顺序，不给锁对象加 MLGO。复核成品时，按 `__alt_instructions` 中指向 `alt_cb_patch_nops` 的 LSE 记录把对应的 `b` 视作 `nop`，并保留未替换对照；另查 vendor 静态键和竞争慢路径。单项回退移除对象名，全部关闭写 `0`。
 
 **回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE`、`RUST_BINDER_THREAD_COLD`、`SM8850_DPUT_COMPACT`、`SM8850_MIGRATE_COMPACT` 和 `SM8850_LSE_LAYOUT` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
 
