@@ -18,8 +18,10 @@ import time
 import zipfile
 
 if __package__:
+    from . import mi17_condition as condition
     from . import mi17_window as window
 else:
+    import mi17_condition as condition
     import mi17_window as window
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -54,8 +56,8 @@ PATH_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt 
                 'nice supported').split()
 SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER,
           'paths': list(PATHS), 'rename': list(RENAME)}
-CLAMPED = ('fixed', 'diag', 'peer', 'window', 'paths', 'rename')
-IDENTIFIED = ('window', 'rename')
+CLAMPED = ('fixed', 'diag', 'peer', 'window', 'paths', 'rename', 'condition')
+IDENTIFIED = ('window', 'rename', 'condition')
 SWAP = ('pageout_256k', 'refault_256k')
 TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
     t for t in DIAG if t.startswith('binder_'))
@@ -149,6 +151,8 @@ def path_order(mode='paths'):
 
 
 def parse(raw, mode='legacy'):
+    if mode == 'condition':
+        return condition.parse(raw, CLOCKS)
     samples = {}
     work = {'paths': PATHS, 'rename': RENAME}.get(mode)
     order = path_order(mode) if work else window.order() if mode == 'window' else diag_order()
@@ -202,6 +206,8 @@ def usable(row, test):
 
 def summary(raw, mode='legacy'):
     rows = parse(raw, mode)
+    if mode == 'condition':
+        return condition.summary([rows])
     if mode == 'window':
         return window.summarize([rows])
     result = {}
@@ -246,10 +252,14 @@ def summary(raw, mode='legacy'):
 def snapshot(adb, extra=''):
     probe = 'su -c ' + shlex.quote(extra + PROBE)
     info = dict(s.split('=', 1) for s in adb('shell', probe).splitlines() if '=' in s)
-    if (info['device'], info['soc'], info['boot'], info['page'], info['ota'], info['selinux'], info['online']) != (
+    check_device(info)
+    return info
+
+
+def check_device(info):
+    if tuple(info.get(k) for k in ('device', 'soc', 'boot', 'page', 'ota', 'selinux', 'online')) != (
             'pudding', 'SM8850', '1', '4096', 'OS4.0.8.0.XPCCNXM', 'Enforcing', '0-7'):
         raise ValueError('requires a booted Xiaomi 17 SM8850 OTA08 with 4K pages, SELinux and both clusters')
-    return info
 
 
 def environment(info):
@@ -294,7 +304,7 @@ def fixed_script(before, mode='fixed'):
     control = ' '.join(bounds) + '\n' + CONTROL.read_text(encoding='utf-8')
     # $! 属于当前 shell；只有受信任的控制脚本获得 root，子进程仍为 uid 2000。
     return f'''set -eu
-{REMOTE} {'rename' if mode == 'rename' else 'fixed'} </dev/null &
+{REMOTE} {mode if mode in ('rename', 'condition') else 'fixed'} </dev/null &
 pid=$!
 abort() {{ if [ "$(readlink /proc/$pid/exe)" = {REMOTE} ]; then kill -KILL "$pid"; fi; }}
 trap abort EXIT
@@ -323,6 +333,7 @@ def validate_control(meta):
 def binary(mode):
     # 各模式使用互斥临时产物；peer 不改原 v2/diag 二进制。
     return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v2'),
+            'condition': BINARY.with_name('luna-mi17-condition-v1'),
             'paths': BINARY.with_name('luna-mi17-paths-v1'), 'rename': BINARY.with_name('luna-mi17-rename-v1')}.get(mode, BINARY)
 
 
@@ -345,6 +356,8 @@ def execute(adb, mode, before, sha):
 
 def check_temperatures(runs, mode, before=None, *, report=False):
     temps = [int(x[t][BATTERY+'temp']) for x in runs for t in ('before', 'after')]
+    if mode == 'condition':
+        temps.extend(int(x['control']['battery_peak']) for x in runs)
     if before is not None:
         temps.append(int(before[BATTERY+'temp']))
     span = max(temps) - min(temps)
@@ -364,6 +377,8 @@ def record(args, first=None):
     sha = hashlib.sha256(binary(args.mode).read_bytes()).hexdigest()
     start = datetime.datetime.now(datetime.timezone.utc)
     extra = window.IDENTITY if args.mode in IDENTIFIED else ''
+    if args.mode == 'condition':
+        extra += condition.CONTEXT
     before = snapshot(adb, (window.IDLE if extra and not first else '') + extra)
     print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
     ready(before)
@@ -376,6 +391,8 @@ def record(args, first=None):
         fixed_script(before, args.mode)  # 上传前排除不可用频点
     data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, mode=args.mode, complete=False,
                 controller_sha256=hashlib.sha256(CONTROL.read_bytes()).hexdigest())
+    if args.mode == 'condition':
+        data['series_utc'] = (first or data)['start_utc']
     if args.mode in IDENTIFIED:
         if not first:
             window.idle_check(before)
@@ -684,7 +701,7 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
     if len({x['binary_sha256'] for x in runs}) != 1:
         raise ValueError('benchmark binary mismatch')
     mode = base[0].get('mode', 'legacy')
-    if mode in ('peer', 'window', 'paths', 'rename') and (thp_experiment or not base[0].get('controller_sha256')):
+    if mode in ('peer', 'window', 'paths', 'rename', 'condition') and (thp_experiment or not base[0].get('controller_sha256')):
         raise ValueError(f'{mode} requires a fixed controller and unchanged policy')
     if any(x.get('mode', 'legacy') != mode or x.get('controller_sha256') != base[0].get('controller_sha256')
            for x in runs):
@@ -695,6 +712,8 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
         for x in group:
             display_identity(x)
             for t in ('before', 'after'):
+                if mode == 'condition':
+                    check_device(x[t])
                 if environment(x[t]) != environment(group[0]['before']):
                     raise ValueError('device, OTA or runtime environment mismatch')
                 if mode != 'legacy':
@@ -719,10 +738,20 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
         groups = [sorted(g, key=lambda x: datetime.datetime.fromisoformat(x['start_utc'])) for g in groups]
         different = mode == 'rename' and new is not None and base[0]['before']['release'] != new[0]['before']['release']
         window.validate_groups(groups, contrast=window_contrast or different)
-    if mode == 'window':
+        if mode == 'condition':
+            for group in groups:
+                if any(run.get('series_utc') != group[0]['start_utc'] for run in group):
+                    raise ValueError('mixed condition series')
+                if not all(re.fullmatch('[0-9a-f]{64}', group[0][key] or '')
+                           for key in ('binary_sha256', 'controller_sha256')):
+                    raise ValueError('invalid condition probe or controller digest')
+    if mode in ('window', 'condition'):
         rows = [[parse(x['csv'], mode) for x in group] for group in groups]
         report_context(groups)
-        window.report(rows, mad, contrast=window_contrast)
+        if mode == 'condition':
+            condition.report(rows, groups)
+        else:
+            window.report(rows, mad, contrast=window_contrast)
         return
     rows = [parse(x['csv'], mode) for x in runs]
     if mode == 'diag':
@@ -813,8 +842,8 @@ def record_series(args):
         display_identity(data)
         if environment(data['after']) != environment(first['before']):
             raise ValueError('runtime environment changed; retained partial evidence')
-        if data.get('mode') == 'window' and args.repeat_of:
-            check_temperatures(args.repeat_of + results, 'window')
+        if data.get('mode') == 'condition' or (data.get('mode') == 'window' and args.repeat_of):
+            check_temperatures((args.repeat_of or []) + results, data['mode'])
     return results
 
 
@@ -857,31 +886,31 @@ if __name__ == '__main__':
     parser.add_argument('--thp-experiment', action='store_true', help='allow THP policy changes and include all fault paths')
     parser.add_argument('--runs', default=5, type=int, choices=range(3, 10))
     parser.add_argument('--mode', choices=(*CLAMPED, 'dynamic', 'ui'),
-                        help='fixed/diag/peer/window/paths/rename clamp both clusters; rename creates temporary files; '
+                        help='fixed/diag/peer/window/paths/rename/condition clamp both clusters; rename creates temporary files; '
                              'ui controls Settings; offline: select ZIP cohort')
     parser.add_argument('--release', help='required exact expected kernel release for recording')
-    parser.add_argument('--notes-sha256', help='window/rename: expected SHA-256 of /sys/kernel/notes')
+    parser.add_argument('--notes-sha256', help='window/rename/condition: expected SHA-256 of /sys/kernel/notes')
     parser.add_argument('--repeat-of', nargs=5, type=pathlib.Path, metavar='JSON',
-                        help='window: first boot records, require a matching new boot before uploading')
+                        help='window/condition: first boot records, require a matching new boot before uploading')
     parser.add_argument('--window-contrast', action='store_true',
                         help='offline only: describe two different window kernels, not a matched experiment')
     args = parser.parse_args()
     if args.window_contrast and not (args.compare and args.new and args.mode in (None, 'window')):
         parser.error('--window-contrast requires --compare BASE... --new NEW... with window records')
-    if args.repeat_of and not (args.serial and args.mode == 'window'):
-        parser.error('--repeat-of is for window recording only')
+    if args.repeat_of and not (args.serial and args.mode in ('window', 'condition')):
+        parser.error('--repeat-of is for window or condition recording only')
     if args.notes_sha256 and not (args.serial and args.mode in IDENTIFIED):
-        parser.error('--notes-sha256 is for window/rename recording only')
+        parser.error('--notes-sha256 is for window/rename/condition recording only')
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
-            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|paths|rename|ui')
+            parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|paths|rename|condition|ui')
         if args.mode in IDENTIFIED:
             if args.runs != 5 or not re.fullmatch('[0-9a-f]{64}', args.notes_sha256 or ''):
                 parser.error(f'{args.mode} requires --runs 5 and --notes-sha256 SHA256')
             if args.repeat_of:
                 args.repeat_of = load_runs(args.repeat_of, None)
-                if any(x.get('mode') != 'window' for x in args.repeat_of):
-                    parser.error('expected first boot window records')
+                if any(x.get('mode') != args.mode for x in args.repeat_of):
+                    parser.error(f'expected first boot {args.mode} records')
                 compare(args.repeat_of)
         if args.mode == 'ui':
             import mi17_ui

@@ -335,6 +335,9 @@ int main(int argc, char **argv)
 #ifdef MI17_RENAME
     CHECK(argc == 2 && !strcmp(argv[1], "rename"));
     int fixed = 1;
+#elif defined(MI17_CONDITION)
+    CHECK(argc == 2 && !strcmp(argv[1], "condition"));
+    int fixed = 1;
 #else
 #line 335
     CHECK(argc == 2 && (!strcmp(argv[1], "fixed") || !strcmp(argv[1], "dynamic")));
@@ -363,6 +366,11 @@ int main(int argc, char **argv)
     int peer_diagnostics(void);
     CHECK(fixed);
     return peer_diagnostics();  // 在 Binder、文件和 PMU 初始化前分流
+#endif
+#ifdef MI17_CONDITION
+    int condition_diagnostics(void);
+    CHECK(fixed);
+    return condition_diagnostics();
 #endif
 #line 343  // 保持 v2/diag 的 CHECK 行号
     file = open(path, O_RDONLY | O_CLOEXEC);
@@ -421,8 +429,10 @@ int main(int argc, char **argv)
     return 0;
 }
 
-#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) + defined(MI17_PATHS) + defined(MI17_RENAME) > 1
+#if defined(MI17_PEER) + defined(MI17_DIAGNOSTICS) + defined(MI17_WINDOW) + defined(MI17_PATHS) + defined(MI17_RENAME) + defined(MI17_CONDITION) > 1
 #error "build diagnostic modes separately"
+#elif defined(MI17_CONDITION)
+#include "mi17_condition.h"
 #elif defined(MI17_RENAME)
 #include "mi17_rename.h"
 #elif defined(MI17_PATHS)

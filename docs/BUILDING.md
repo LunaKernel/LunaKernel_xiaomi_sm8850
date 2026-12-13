@@ -93,7 +93,7 @@ python3 tools/mi17_layout.py "$BASE_DELIVERY" "$NEW_DELIVERY" --llvm-objdump "$L
 
 ```bash
 python3 tools/mi17_bench.py --summarize "${NEW[@]}"
-# 普通模式，或同版 window 的两次不同启动
+# 普通模式，或同版 window / condition 各自的两次不同启动
 python3 tools/mi17_bench.py --compare "${BASE[@]}" --new "${NEW[@]}"
 # 异版 window：只描述实测差异，同槽、不同 release、notes 与启动；温差按组检查
 python3 tools/mi17_bench.py --window-contrast --compare "${BASE[@]}" --new "${NEW[@]}"
@@ -101,7 +101,7 @@ python3 tools/mi17_bench.py --window-contrast --compare "${BASE[@]}" --new "${NE
 python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 ```
 
-**同启动复采只看漂移。** 两组 `window` 分别用 `--summarize` 校验，核对启动身份、探针和控制器摘要，列出开机时长与温区。不要把同启动两组当作跨启动复现；温差超限时只并列描述，不更新基线。按[指标取舍](PERFORMANCE.md#指标取舍)区分主判据、保护项和诊断项。
+**同启动复采只看漂移。** 两组 `window` 或两组 `condition` 分别用 `--summarize` 校验，核对启动身份、探针和控制器摘要，列出开机时长与温区。不要把同启动两组当作跨启动复现；温差超限时只并列描述，不更新基线。按[指标取舍](PERFORMANCE.md#指标取舍)区分主判据、保护项和诊断项。
 
 累计成本中的 `slow` 按各组自己的批次单位成本中位数 × 1.25 统计。可比路径另列 `slow_vs_base`：用同一核、测试和指标的基线阈值统计新组超限批次，识别整组变慢但组内离群减少的情况。两者都不剔除批次，不替代累计成本或请求尾延迟。
 
@@ -121,6 +121,7 @@ python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${HIST[@]}" --ol
 | 模式 | Zig 宏 / 输出名（位于 `work/tools/`） | 用途与影响 |
 |---|---|---|
 | [window](../tools/mi17_window.h) | `MI17_WINDOW` / `luna-mi17-window-v2` | 独立测 Binder；五进程，预热后十轮，每核、每载荷的 `timed` 单项 300 ms，按实际次数和时间计算。固定次数、逐笔计时和 `gettid` 不变。历史 v1（100 ms）只按原协议重放，不与 v2 混比。 |
+| [condition](../tools/mi17_condition.h) | `MI17_CONDITION` / `luna-mi17-condition-v1` | 同版前序校准，五进程。匿名依赖环共 68 MiB；只读负查找、空 Binder PING、两种 `gettid`。不清缓存，不创建测试文件，不测 Futex，不代替原模式。 |
 | [paths](../tools/mi17_paths.h) | `MI17_PATHS` / `luna-mi17-paths-v1` | 只读查找：每批 128 个新名字首次/重复 ENOENT，热命中作对照；VMA 拆合按一对 `mprotect`、销毁按整片 `munmap` 计。不清缓存，不能推定内核命中次数或异步回收成本。 |
 | [rename](../tools/mi17_rename.h) | `MI17_RENAME` / `luna-mi17-rename-v1` | **独立授权的写入模式**，不随 `paths` 执行。要求 F2FS，每进程在 `/data/local/tmp` 新建随机私有目录和两个空文件。分测同目录移至空名、交换、目标已存在拒绝；每批 31 次 `renameat2`，两核各预热一轮再测 11 轮。 |
 | [fixed / dynamic](../tools/mi17_bench.c) | 无 / `luna-mi17-bench-v2` | 定频综合负载或自然调频子集。定频含[内存与文件](../tools/mi17_memory.h)测试，对自身页换出、匿名 F2FS 临时写入每进程 3296 KiB，非持续压力或闪存吞吐。 |
@@ -133,14 +134,23 @@ python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${HIST[@]}" --ol
 mkdir -p work/tools
 zig cc -target aarch64-linux-musl -O2 -static -s -Wall -Wextra -Werror -pthread \
   -DMI17_WINDOW tools/mi17_bench.c -o work/tools/luna-mi17-window-v2
-# NOTES 为事先核实的目标 Image 内核注记 SHA-256；仅 window 和 rename 要求此参数
+# NOTES 为事先核实的目标 Image 内核注记 SHA-256；window、condition 和 rename 要求此参数
 python3 tools/mi17_bench.py --serial "$ANDROID_SERIAL" --release "$RELEASE" --mode window --notes-sha256 "$NOTES"
 ```
 
-- **预检。** `window` 和 `rename` 共用[启动校验](../tools/mi17_window.py)，上传前查两段约 2 秒的非 idle 占比，均须 ≤20%，失败停止。CPU PSI 仅记录。五进程不是五次启动。只有 `window` 同版跨启动复测才加 `--repeat-of "${FIRST[@]}"`，不用于换版或同次启动。
+- **预检。** `window`、`condition` 和 `rename` 共用[启动校验](../tools/mi17_window.py)，上传前查两段约 2 秒的非 idle 占比，均须 ≤20%，失败停止。CPU PSI 仅记录。五进程不是五次启动。`window` 和 `condition` 同版跨启动复测才加 `--repeat-of "${FIRST[@]}"`，不用于换版或同次启动。
 - **重命名边界。** `rename` 使用独立入口，核对内核注记和启动身份。`NOREPLACE` 成功与 `EXCHANGE` 分开报，`EEXIST` 可能在 VFS 即返回，只作负对照。批后核验两个 inode 和空名，正常退出仅清理自建对象；强杀可能残留 `luna-rename-*`，须先核实，不批量删除。不测覆盖、跨目录、持久化或闪存吞吐，不能拿 `paths` 补缺失基线。
 - **隔离与恢复。** 微基准以 UID 2000 临时上传 `/data/local/tmp/luna-mi17-bench-v2`，拒绝覆盖，验摘要、`chmod 700`、运行后复核删除。`su` 读环境；除 `dynamic` 外用[控制器](../tools/mi17_control.sh)临时设置 nice −10、policy0/6 为 2496000/2880000 kHz，退出时恢复并回读原上下限。`dynamic` 保留 WALT、nice 0。不改温控、THP、ZRAM 或清缓存。断连或控制器被强杀不能保证恢复，先核实原值，不盲目重试。
 - **解释。** 环境、协议、频率或记录校验失败不拼组；温差上限 3 °C，窗口低温例外要求全部快照和控制器峰值 ≤25.5 °C。`all-valid` 含全部有效路径，`matched` 只含匹配路径；仅有意改变 THP 时用 `--thp-experiment`。`slow` / `extra` 解释慢批，不剔除也不重复计费。`fixed` 的进程重采样与留出只说明组内敏感性。取舍见[性能判据](PERFORMANCE.md)。
+
+### 前序负载校准（condition-v1）
+
+先留原协议对照，校准另采。每进程预热一轮、正式六轮，每核每目标分别执行以下六种组合。每种组合在每个位置各一次，同一目标块内不同组合的 30 种有向相邻关系各一次；跨块边界不作此保证。每次均重新施加前序，不在两项测试间共用一次覆盖。
+
+1. **制造两种历史。** 依赖读取 524288 步，每个槽 64 B。4 MiB 环走八圈，首圈与后七圈分报；32 MiB 环只走一圈。首圈不保证冷，等步数不等时。
+2. **干预。** `none` 不再处理（已有指定历史，并非原协议）；`compute` 纯算术至少 64/47 ms（CPU4/7）；`sweep` 遍历另一个 32 MiB 环一圈。先核对实际时长，算术只近似匹配，不宣称完全隔离用时或调频。
+3. **紧接着测。** 预先触页、生成名字、查频，记录处理结束至批起表的间隔。测 128 个新名字首查与同名复查，或 128 次空 PING（首笔及后 127 笔另列 wall）。计时开销保留；缺页和切换覆盖整次试验。`sample_ms` 仅是进程前后快照，不外推到短批。另以相同算术预热交错测 `gettid` 包装器和直接 `svc`，只记用户计时函数的 SP 模 64。
+4. **[重放](../tools/mi17_condition.py)。** 只接收同次采集的五进程，温差含控制器峰值，跨启动限同内核版本、同注记和同槽。先报每格原始成本与进程间标准差，再按同进程、核、轮计算两种历史的 CPU 成本差（32 减 4 MiB）。`CPU shift` 是干预本身的成本偏移；`change vs` 是平均绝对差的变化，负值表示差距缩小；`omit` 为分别留一进程或同序整轮的范围。间隔超过 5 µs 只计数，不能据此挑样。
 
 ## 交付与身份
 
