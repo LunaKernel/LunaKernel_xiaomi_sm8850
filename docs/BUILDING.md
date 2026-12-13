@@ -40,7 +40,7 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **Rust Binder AutoFDO 已纳入基线。** [固定参数](../.env) `RUST_BINDER_REMAP=1`，校验[九项映射](../patches/rust-binder-autofdo.map)摘要，仅向 `rust_binder_main.o` 的 rustc 传参。[命令审计](../tools/audit_compile_commands.py)核对生产与消费阶段、当次 remarks、bitcode 和原始 Profile，生成 `binder-autofdo.current.tsv`。缺项、重复应用或参数外溢即失败，不静默降级。
 
-**MLGO 寄存器分配。** `SM8850_SLUB_DCACHE_MLGO=1` 保留 `mm/slub.o`、`fs/dcache.o`；本批 `SM8850_FAIR_MLGO=1` 只追加 `kernel/sched/fair.o`，不改调度策略或循环对齐。预编译和最终审计都要求每个启用对象恰好一次 release advisor。只关 fair 即回到上一通过组合；两项都关则只保留 Binder。
+**MLGO 寄存器分配。** `SM8850_SLUB_DCACHE_MLGO=1` 保留 `mm/slub.o`、`fs/dcache.o`；`SM8850_FAIR_MLGO=1` 只追加 `kernel/sched/fair.o`，不改调度策略或循环对齐。预编译和最终审计都要求每个启用对象恰好一次 release advisor。只关 fair 即回到上一通过组合；两项都关则只保留 Binder。
 
 **C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认基线无 advisor，候选仅多一次 `-mllvm -regalloc-enable-advisor=release`（预筛标 `mixed`，不再作为空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
 
