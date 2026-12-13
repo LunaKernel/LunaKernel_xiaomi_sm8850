@@ -460,8 +460,10 @@ def cumulative(batches, metric):
     rows = [b for run in batches for b in run]
     ops = sum(b['n'] for b in rows)
     typical = statistics.median(b[metric] / b['n'] for b in rows)
-    slow = [b for b in rows if b[metric] > 1.25 * typical * b['n']]
+    threshold = 1.25 * typical
+    slow = [b for b in rows if b[metric] > threshold * b['n']]
     return dict(ns=sum(b[metric] for b in rows) / ops, ops=ops, batches=len(rows), slow=len(slow),
+                threshold_ns=threshold,
                 extra_ns=sum(b[metric] - typical * b['n'] for b in slow) / ops,
                 runs=[sum(b[metric] for b in run) / sum(b['n'] for b in run) for run in batches])
 
@@ -490,7 +492,11 @@ def report_cost(name, scope, batches, split, allow_delta, metrics=COST):
             b = cumulative(batches[split:], metric)
             line += f' new={describe(b)}'
             if allow_delta and a and b:
-                line += f" ({100 * (1 - b['ns'] / a['ns']):+.2f}%)"
+                # 整组变慢时组内阈值也会升高；只在同路径对照中固定基线阈值。
+                limit = a['threshold_ns']
+                shifted = sum(row[metric] > limit * row['n'] for run in batches[split:] for row in run)
+                line += (f" ({100 * (1 - b['ns'] / a['ns']):+.2f}%)"
+                         f" slow_vs_base={shifted}/{b['batches']} (>{limit:.2f} ns/op)")
         print(line)
 
 

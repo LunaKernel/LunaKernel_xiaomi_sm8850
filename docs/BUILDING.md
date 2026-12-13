@@ -73,6 +73,8 @@ python3 tools/mi17_bench.py --window-contrast --compare "${BASE[@]}" --new "${NE
 python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 ```
 
+累计成本中的 `slow` 按各组自己的批次单位成本中位数 × 1.25 统计。可比路径另列 `slow_vs_base`：用同一核、测试和指标的基线阈值统计新组超限批次，识别整组变慢但组内离群减少的情况。两者都不剔除批次，不替代累计成本或请求尾延迟。
+
 **确需采集时只选相关模式。** 每组须事先获准。核对 `pudding`、SM8850、OTA08、4 KiB、Enforcing 和目标 Image 的完整 `RELEASE`，不要用设备现读值充当预期值。由机主确认无第三方调度干预、启动完成、亮屏、供电与前台稳定，采集中勿操作。记录开机时长，不设固定等待时间。
 
 | 模式 | Zig 宏 / 输出名（位于 `work/tools/`） | 用途与影响 |

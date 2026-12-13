@@ -295,11 +295,20 @@ class ControlledTests(unittest.TestCase):
         batches = [[dict(n=2, wall_ns=200, thread_ns=80) for _ in range(5)] for _ in range(2)]
         batches[1].append(dict(n=5, wall_ns=1000, thread_ns=200))
         self.assertEqual(bench.cumulative(batches, 'wall_ns'),
-                         dict(ns=120, ops=25, batches=11, slow=1, extra_ns=20, runs=[100, 2000/15]))
+                         dict(ns=120, ops=25, batches=11, slow=1, threshold_ns=125, extra_ns=20, runs=[100, 2000/15]))
         self.assertEqual(bench.cumulative(batches, 'thread_ns')['slow'], 0)
         with self.assertRaises(ValueError):
             bench.cumulative(batches, 'p99_ns')
         self.assertIsNone(bench.cumulative([batches[0][:4], batches[1]], 'wall_ns'))
+
+    def test_fixed_baseline_exposes_distribution_shift(self):
+        base = [dict(n=2, total_cpu_ns=200) for _ in range(5)]
+        new = [dict(n=3, total_cpu_ns=600) for _ in range(5)]
+        new.append(dict(n=4, total_cpu_ns=500))  # 恰好等于基线阈值，不计慢批。
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            bench.report_cost('4:futex_cross', 'all-valid', [base, new], 1, True, ('total_cpu_ns',))
+        self.assertIn('ops=19 slow=0/6', out.getvalue())
+        self.assertIn('slow_vs_base=5/6 (>125.00 ns/op)', out.getvalue())
 
     def test_replay_reports_all_paths_without_spurious_delta(self):
         def make(i):
@@ -323,6 +332,7 @@ class ControlledTests(unittest.TestCase):
         self.assertIn('all-valid (descriptive) base=100.00 ns/op ops=330 slow=0/33', text)
         self.assertIn('new=109.09 ns/op ops=330 slow=3/33 extra=9.09', text)
         self.assertIn('insufficient matching', text)
+        self.assertNotIn('slow_vs_base', text)
         self.assertNotIn('%', text)
         self.assertIn('(-9.09%)', report(True))
         for run in new:
