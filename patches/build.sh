@@ -81,19 +81,25 @@ verify_autofdo_profile() {
 
 configure_binder_remap() {
     local map="${HOST_WORKSPACE_DIR}/patches/rust-binder-autofdo.map"
+    local flags
     BINDER_AUDIT_ARGS=()
-    case "${RUST_BINDER_REMAP:?缺少 Binder 映射开关}" in
-        0) return 0 ;;
-        1) ;;
-        *) die "Binder 映射开关只能为 0 或 1" ;;
+    case "${RUST_BINDER_REMAP:?缺少 Binder 映射开关}:${RUST_BINDER_THREAD_COLD:?缺少 Binder 线程创建开关}" in
+        0:0) return 0 ;;
+        1:0|1:1) ;;
+        *) die "Binder 线程创建策略只能叠加在映射基线上（开关均为 0 或 1）" ;;
     esac
     [ -f "${map}" ] && [ ! -L "${map}" ] && \
         [ "$(sha256_file "${map}")" = "${RUST_BINDER_REMAP_SHA256:?缺少 Binder 映射 pin}" ] || \
         die "Binder AutoFDO 映射校验失败"
     # 不接受已有目录；路径随构建变化，使 Kbuild 不复用上次 rustc 的优化记录。
     mkdir "${AUDIT_DIR}/binder-remarks" || die "无法建立本次 Binder 优化记录目录"
-    MAKE_ARGS+=(RUSTFLAGS_rust_binder_main.o="-Cllvm-args=-sample-profile-remapping-file=${map} -Cremark=sample-profile-impl -Zremark-dir=${AUDIT_DIR}/binder-remarks")
+    flags="-Cllvm-args=-sample-profile-remapping-file=${map} -Cremark=sample-profile-impl -Zremark-dir=${AUDIT_DIR}/binder-remarks"
     BINDER_AUDIT_ARGS=(--binder-remap)
+    if [ "${RUST_BINDER_THREAD_COLD}" = 1 ]; then
+        flags+=' -Cllvm-args=-force-attribute=_RNvMs2_NtCsdHjEnpvSfDr_11rust_binder6threadNtB5_6Thread3new:cold'
+        BINDER_AUDIT_ARGS+=(--binder-thread-cold)
+    fi
+    MAKE_ARGS+=(RUSTFLAGS_rust_binder_main.o="${flags}")
 }
 
 configure_object_flags() {

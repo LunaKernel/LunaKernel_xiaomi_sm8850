@@ -67,7 +67,8 @@ class CompilerAuditTests(unittest.TestCase):
     def save(self, name, cmd):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu, self.page_cmd: self.page}
+        units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu,
+                 self.page_cmd: self.page, audit.BINDER_CMD: audit.BINDER_UNIT}
         target = units[name] + '.o' if name in units else 'obj'
         path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
 
@@ -100,23 +101,24 @@ class CompilerAuditTests(unittest.TestCase):
                     self.run_audit()
         self.run_audit('--preflight')  # stale map_range command is out of scope
 
-    def configure(self, switch, digest=binder.MAP_SHA256):
+    def configure(self, switch, digest=binder.MAP_SHA256, thread='0'):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
-        HOST_WORKSPACE_DIR=$1 AUDIT_DIR=$2 RUST_BINDER_REMAP=$3 RUST_BINDER_REMAP_SHA256=$4
+        HOST_WORKSPACE_DIR=$1 AUDIT_DIR=$2 RUST_BINDER_REMAP=$3 RUST_BINDER_REMAP_SHA256=$4 RUST_BINDER_THREAD_COLD=$5
         MAKE_ARGS=(CLANG_AUTOFDO_PROFILE=prof)
         configure_binder_remap
         printf '%s\\n' "${MAKE_ARGS[@]}" "${BINDER_AUDIT_ARGS[@]}"
         '''
         return subprocess.run(['bash', '-c', script, 'fixture', str(binder.MAP.parents[1]), str(self.root),
-                               switch, digest], capture_output=True, text=True, timeout=10)
+                               switch, digest, thread], capture_output=True, text=True, timeout=10)
 
-    def binder_stages(self):
+    def binder_stages(self, thread='0'):
         self.save(self.record, self.clang + f' -mstrict-align -o {self.unit}.o {self.unit}.c')
-        result = self.configure('1')
+        result = self.configure('1', thread=thread)
         self.assertEqual(result.returncode, 0, result.stderr)
-        profile, flags, option = result.stdout.splitlines()
+        profile, flags, option, *extra = result.stdout.splitlines()
         self.assertEqual((profile, option), ('CLANG_AUTOFDO_PROFILE=prof', '--binder-remap'))
+        self.assertEqual(extra, ['--binder-thread-cold'] if thread == '1' else [])
         self.assertTrue(flags.startswith('RUSTFLAGS_rust_binder_main.o='))
         unit = audit.BINDER_UNIT
         producer = (f'OBJTREE={self.root} {self.rust} {flags.split("=", 1)[1]} '
@@ -136,6 +138,49 @@ class CompilerAuditTests(unittest.TestCase):
             self.run_audit()
         self.save(audit.BINDER_CMD, self.rust + ' src.rs; ' + consumer)
         self.run_audit()
+
+    def test_binder_thread_creation_is_cold_only_on_its_rustc_producer(self):
+        for remap, thread in [('0', '1'), ('1', '2'), ('1', '')]:
+            self.assertNotEqual(self.configure(remap, thread=thread).returncode, 0)
+        producer, consumer = self.binder_stages(thread='1')
+        attr = '-force-attribute=' + audit.THREAD_NEW + ':cold'
+        flag = '-Cllvm-args=' + attr
+        flags = ('--binder-remap', '--binder-thread-cold')
+        good = producer + '; ' + consumer
+        self.assertEqual(good.count(flag), 1)
+        self.save(audit.BINDER_CMD, good)
+        self.run_audit('--preflight', *flags)
+        with self.assertRaisesRegex(SystemExit, 'requires Binder remap'):
+            self.run_audit(flags[1])
+        with self.assertRaisesRegex(SystemExit, 'function attribute'):
+            self.run_audit(flags[0])
+        record = self.root / audit.BINDER_CMD
+        record.write_text(record.read_text().replace('savedcmd_' + audit.BINDER_UNIT, 'savedcmd_wrong'))
+        with self.assertRaisesRegex(SystemExit, 'mismatched saved target'):
+            self.run_audit(*flags)
+        for bad in [good.replace(flag, ''), good.replace(flag, flag + ' ' + flag),
+                    good.replace(':cold', ':noinline'), good.replace(audit.THREAD_NEW, audit.THREAD_LOOKUP),
+                    good.replace(' -c ', ' -mllvm ' + attr + ' -c ')]:
+            self.save(audit.BINDER_CMD, bad)
+            with self.subTest(command=bad), self.assertRaisesRegex(SystemExit, 'function attribute'):
+                self.run_audit(*flags)
+        self.save(audit.BINDER_CMD, good)
+        symbol = f'00000000000020b0 l     F .text.unlikely.\t00000000000005f0 {audit.THREAD_NEW}\n'
+        text = (symbol + f'0000000000015080 <{audit.THREAD_LOOKUP}>:\n'
+                '  0000000000015244:  R_AARCH64_CALL26\t.text.unlikely.+0x20b0\n')
+        with mock.patch.object(audit, 'audit_binder'), \
+                mock.patch.object(audit.subprocess, 'check_output', return_value=text) as dump:
+            self.run_audit(*flags)
+            self.assertEqual(dump.call_args.args[0][-1], self.root / (audit.BINDER_UNIT + '.o'))
+            for bad in [symbol + text, text.replace('F .text.unlikely.', 'F .text.'),
+                        text.replace('+0x20b0', '+0x20b4'), text.replace('CALL26', 'JUMP26'),
+                        text.replace(audit.THREAD_LOOKUP, 'other'), text + text.splitlines(True)[-1]]:
+                dump.return_value = bad
+                with self.subTest(dump=bad), self.assertRaisesRegex(SystemExit, 'Binder AutoFDO audit failed'):
+                    self.run_audit(*flags)
+        self.save('rust/.core.o.cmd', self.rust + ' -Zthreads=8 ' + flag + ' src.rs')
+        with self.assertRaisesRegex(SystemExit, 'function attribute'):
+            self.run_audit('--preflight', *flags)
 
     def test_binder_only_rejects_mixed_stale_and_duplicate_commands(self):
         producer, consumer = self.binder_stages()

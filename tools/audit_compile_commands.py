@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+from mi17_binder import TARGET as BINDER_TARGET
+
 
 def stages(command):
     lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|')
@@ -71,20 +73,26 @@ NOINLINE = {'rcu_read_unlock_special': ('kernel/rcu/tree', '__rcu_read_unlock'),
 OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall',
                 'kernel/rcu/.tree.o.cmd': 'kernel/rcu/tree'}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
+BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
+BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
+THREAD_NEW = f'_RNvMs2_Nt{BINDER_TARGET}6threadNtB5_6Thread3new'
+THREAD_LOOKUP = f'_RNvMs4_Nt{BINDER_TARGET}7processNtB5_7Process18get_current_thread'
 
 
-def check_object_flags(mlgo, syscall, noinline, relative, wrappers, tool, args, llvm, profile, common_llvm):
+def check_object_flags(mlgo, syscall, noinline, thread_cold, relative, wrappers, tool, args, llvm, profile, common_llvm):
     unit = OBJECT_UNITS.get(relative)
     overrides = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                  ('force-attribute', 'force-remove-attribute', 'forceattrs-csv-path')]
     expected = ['-force-attribute=' + name + ':noinline' for name in noinline if NOINLINE[name][0] == unit]
+    if thread_cold and relative == BINDER_CMD and tool == 'rustc':
+        expected = ['-force-attribute=' + THREAD_NEW + ':cold']
     if overrides != expected:
         return 'missing, duplicate or misplaced function attribute'
     advisors = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                 ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
     if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
         return 'missing, duplicate or misplaced MLGO advisor'
-    if relative == SYSCALL_CMD or overrides:
+    if relative == SYSCALL_CMD or (unit and overrides):
         # Kbuild 先加 split，只有 syscall.o 可以在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
         split = ['-fsplit-machine-functions']
         expected = [*common_llvm, '-enable-fs-discriminator=true', '-improved-fs-discriminator=true',
@@ -137,8 +145,21 @@ def audit_noinline(root, toolchain, name):
         raise SystemExit(f'{unit}.o: expected one direct call from {caller} to {name}')
 
 
-BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
-BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
+def audit_thread_creation(root, toolchain):
+    # rustc 的函数属性须经过 llvm-link 和 Clang 后仍生效。多个函数共用一个冷段，
+    # 所以 CALL26 的目标可能是节名加偏移；不能仅凭跳入冷段判定命中。
+    text = subprocess.check_output([pathlib.Path(toolchain) / 'bin/llvm-objdump', '-tdr',
+                                    '--disassemble-symbols=' + THREAD_LOOKUP, root / (BINDER_UNIT + '.o')],
+                                   text=True, timeout=30)
+    offsets = re.findall(r'^([0-9a-f]+)\s+l\s+F\s+\.text\.unlikely\.\s+[0-9a-f]+ ' + THREAD_NEW + '$', text, re.M)
+    if len(offsets) != 1:
+        raise ValueError('missing or ambiguous cold Binder Thread::new')
+    offset = int(offsets[0], 16)
+    target = '.text.unlikely.' + (f'+{offset:#x}' if offset else '')
+    calls = re.findall(r'^\s*[0-9a-f]+:\s+R_AARCH64_CALL26[ \t]+(\S+)[ \t]*$', text, re.M)
+    if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != [THREAD_LOOKUP]
+            or sum(name in (THREAD_NEW, target) for name in calls) != 1):
+        raise ValueError('expected one direct Binder thread creation call')
 
 
 def check_binder_stage(enabled, relative, kind, wrappers, args, llvm, audit_dir):
@@ -260,7 +281,12 @@ def main():
         raise SystemExit('fair MLGO requires SLUB/dcache MLGO')
     if mlgo:
         scope.pop()
+    thread_cold = scope[-1:] == ['--binder-thread-cold']
+    if thread_cold:
+        scope.pop()
     binder = scope[-1:] == ['--binder-remap']
+    if thread_cold and not binder:
+        raise SystemExit('cold thread creation requires Binder remap')
     if mlgo and not binder:
         raise SystemExit('SLUB/dcache MLGO requires Binder remap')
     if binder:
@@ -305,7 +331,8 @@ def main():
             if not line.startswith(('savedcmd_', 'cmd_')) or ' := ' not in line:
                 continue
             key, command = line.split(' := ', 1)
-            if relative in OBJECT_UNITS and key.split('_', 1)[1] != OBJECT_UNITS[relative] + '.o':
+            unit = BINDER_UNIT if relative == BINDER_CMD else OBJECT_UNITS.get(relative)
+            if unit and key.split('_', 1)[1] != unit + '.o':
                 issues.append(relative + ': mismatched saved target')
             for tokens in stages(command):
                 compiler = next((i for i, token in enumerate(tokens)
@@ -318,8 +345,8 @@ def main():
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
                 enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei, PAGE_ALLOC_CMD: page_alloc}.get(relative, mlgo)
-                issue = check_object_flags(enabled, syscall, noinline, relative, tokens[:compiler], tool, args, llvm,
-                                           profile, common_llvm)
+                issue = check_object_flags(enabled, syscall, noinline, thread_cold, relative, tokens[:compiler],
+                                           tool, args, llvm, profile, common_llvm)
                 if issue:
                     issues.append(relative + ': ' + issue)
                 if relative in OBJECT_UNITS and (relative, 'clang-c') not in required:
@@ -422,6 +449,8 @@ def main():
     if binder and not scope:
         try:
             audit_binder(root, toolchain, profile, audit_dir)
+            if thread_cold:
+                audit_thread_creation(root, toolchain)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise SystemExit('Binder AutoFDO audit failed: ' + str(exc)) from exc
     audit_bitcode(root, toolchain, tune,
