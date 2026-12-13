@@ -86,7 +86,8 @@ def report(base, sample, old=None):
     elif mode == 'paths':
         suites = {t: [(4, t), (7, t)] for t in bench.PATHS}
     else:
-        suites = {'roundtrip+cross': [(c, t) for c in (4, 7) for t in bench.PEER]}
+        suites = {t: [(4, t), (7, t)] for t in bench.PEER}
+        suites['roundtrip+cross'] = [(c, t) for c in (4, 7) for t in bench.PEER]
         for name, group in zip(('base', 'sample', 'old-base'), rows):
             trips = [x for run in group for (_, _, r), x in run.items() if r]
             ratio = sum(x['total_cpu_ns'] for x in trips) / sum(x['wall_ns'] for x in trips)
