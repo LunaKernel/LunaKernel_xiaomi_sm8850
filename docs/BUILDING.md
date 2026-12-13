@@ -56,7 +56,9 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 | `kernel/rcu/tree.o` | `__rcu_read_unlock` → `rcu_read_unlock_special` | 区分嵌套、最外层及延后上报，特殊退出计入两层栈帧。 |
 | `mm/page_alloc.o` | `free_unref_folios` → `free_pcppages_bulk` | 区分本来就独立的回吐与原内联副本。按实际块数、合并层数和空列表数计算，单列持锁区间；不拆补库。 |
 
-**回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE` 和 `RUST_BINDER_THREAD_COLD` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
+**目录项引用释放。** `SM8850_DPUT_COMPACT=1` 只在 `fs/dcache.o` 的 release advisor 后加 `dput:minsize`、`-mno-global-merge` 和 `__preempt_count_dec_and_test:alwaysinline`。后两项避免合并每 CPU 计数器地址影响其他函数、避免把抢占检查拆入冷段。预编译和最终审计检查 `dput` 的 48 B 帧及 `lockref_put_return`、`lockref_mark_dead` 调用。复核时与仅开原 advisor 对照，特别检查 `shrink_dentry_list`、`d_lru_add` 和 `dentry_lru_isolate`，不能只查 `dput`。
+
+**回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE`、`RUST_BINDER_THREAD_COLD` 和 `SM8850_DPUT_COMPACT` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
 
 **C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认只相差目标参数（例如 MLGO 仅多一次 `-mllvm -regalloc-enable-advisor=release`；已有固定属性或 advisor 均标 `mixed`，不作空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
 

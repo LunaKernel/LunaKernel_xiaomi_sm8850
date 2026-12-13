@@ -108,6 +108,7 @@ configure_object_flags() {
     local fair=${SM8850_FAIR_MLGO:?缺少 fair MLGO 开关}
     local namei=${SM8850_F2FS_NAMEI_MLGO:?缺少 F2FS namei MLGO 开关}
     local page=${SM8850_PAGE_ALLOC_MLGO:?缺少页分配 MLGO 开关}
+    local dput=${SM8850_DPUT_COMPACT:?缺少 dput 紧凑编译开关}
     local syscall=${SM8850_SYSCALL_IR_PROFILE:?缺少 arm64 syscall 样本开关}
     local -a noinline=()
     OBJECT_AUDIT_ARGS=()
@@ -124,6 +125,10 @@ configure_object_flags() {
     case "${syscall}:${fair}" in
         0:*|1:1) ;;
         *) die "arm64 syscall 样本开关只能为 0 或 1，启用须叠加在 fair 基线上" ;;
+    esac
+    case "${dput}:${fair}" in
+        0:*|1:1) ;;
+        *) die "dput 紧凑编译开关只能为 0 或 1，启用须叠加在 fair 基线上" ;;
     esac
     case "${base}:${fair}:${namei}" in
         0:0:0) return 0 ;;
@@ -151,6 +156,12 @@ configure_object_flags() {
         flags+=' -mllvm -salvage-stale-profile=true -mllvm -disable-ra-fsprofile-loader=true'
         flags+=' -mllvm -disable-layout-fsprofile-loader=true)'
         OBJECT_AUDIT_ARGS+=(--syscall-ir-profile)
+    fi
+    if [ "${dput}" = 1 ]; then
+        # minsize 单用会使其他 LRU 路径换用合并计数器地址，并拆出抢占检查。
+        flags+=' $(if $(filter fs/dcache.o,$@),-mllvm -force-attribute=dput:minsize -mno-global-merge'
+        flags+=' -mllvm -force-attribute=__preempt_count_dec_and_test:alwaysinline)'
+        OBJECT_AUDIT_ARGS+=(--dput-compact)
     fi
     for name in "${noinline[@]}"; do
         case "${name}" in

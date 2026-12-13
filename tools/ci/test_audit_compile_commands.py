@@ -27,6 +27,8 @@ class CompilerAuditTests(unittest.TestCase):
     page = 'mm/page_alloc'
     page_cmd = 'mm/.page_alloc.o.cmd'
     pcp_flag = '-mllvm -force-attribute=free_pcppages_bulk:noinline'
+    compact = ('-mllvm -force-attribute=dput:minsize -mno-global-merge '
+               '-mllvm -force-attribute=__preempt_count_dec_and_test:alwaysinline')
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -58,7 +60,7 @@ class CompilerAuditTests(unittest.TestCase):
                      'toolchain', layout, '8', autofdo]
 
     def producer(self, unit, extra=''):
-        if unit in (self.syscall, self.rcu, self.page):
+        if unit in (self.syscall, self.rcu, self.page, 'fs/dcache'):
             extra = ('-fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true '
                      '-mllvm -improved-fs-discriminator=true -fsplit-machine-functions ' + extra)
         return (self.clang.replace(' -c ', ' ') + ' -O2 -fprofile-sample-use=prof ' + extra
@@ -219,7 +221,7 @@ class CompilerAuditTests(unittest.TestCase):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
         MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
-        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6 SM8850_PAGE_ALLOC_MLGO=$7
+        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6 SM8850_PAGE_ALLOC_MLGO=$7 SM8850_DPUT_COMPACT=$8
         configure_object_flags
         echo "audit:${OBJECT_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
@@ -231,8 +233,8 @@ class CompilerAuditTests(unittest.TestCase):
                                             'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0'):
-            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page]
+        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0', dput='0'):
+            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page, dput]
             return subprocess.run(args, cwd=self.root, capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
@@ -266,6 +268,14 @@ class CompilerAuditTests(unittest.TestCase):
                                    + ' --noinline=rcu_read_unlock_special --noinline=free_pcppages_bulk')
                     expected[expected.index('mm/page_alloc.o:')] += flags + ' ' + self.pcp_flag
                     self.assertEqual(both.stdout.splitlines(), expected)
+                    compact = probe(base, fair, namei, syscall=syscall, page='1', dput='1',
+                                    noinline='rcu_read_unlock_special free_pcppages_bulk')
+                    self.assertEqual(compact.returncode, 0, compact.stderr)
+                    expected[0] = expected[0].replace(' --noinline=', ' --dput-compact --noinline=', 1)
+                    expected[expected.index('fs/dcache.o:' + flags)] += ' ' + self.compact
+                    self.assertEqual(compact.stdout.splitlines(), expected)
+        for fair, dput in [('0', '1'), ('1', ''), ('1', '2')]:
+            self.assertNotEqual(probe('1', fair, '0', dput=dput).returncode, 0)
         single = probe('1', '1', '0', noinline='free_pcppages_bulk')
         self.assertIn('mm/page_alloc.o:' + self.pcp_flag, single.stdout.splitlines())
         for page, names in [('1', '0'), ('1', 'rcu_read_unlock_special'), ('2', 'free_pcppages_bulk')]:
@@ -405,6 +415,49 @@ class CompilerAuditTests(unittest.TestCase):
             self.save('fs/.tree.o.cmd', bad)
             with self.assertRaisesRegex(SystemExit, 'misplaced function attribute'):
                 self.run_audit(*flags)
+
+    def test_compact_dput_is_local_preserves_advisor_and_checks_frame(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--dput-compact')
+        with self.assertRaisesRegex(SystemExit, 'requires fair'):
+            self.run_audit('--preflight', *flags[:2], flags[-1])
+        advisor = '-mllvm -regalloc-enable-advisor=release'
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, advisor))
+        self.save(audit.BINDER_CMD, '; '.join(self.binder_stages()))
+        self.run_audit('--preflight', *flags[:-1])
+        good = self.producer('fs/dcache', advisor + ' ' + self.compact)
+        self.save(audit.DCACHE_CMD, good)
+        with self.assertRaisesRegex(SystemExit, 'function attribute'):
+            self.run_audit('--preflight', *flags[:-1])
+        asm = ('0000000000000004 <dput>:\n    8: a9bd7bfd  stp x29, x30, [sp, #-48]!\n'
+               '  28: R_AARCH64_CALL26 lockref_put_return\n  120: R_AARCH64_CALL26 lockref_mark_dead\n')
+        with mock.patch.object(audit, 'audit_binder'), \
+                mock.patch.object(audit.subprocess, 'check_output', return_value=asm) as dump:
+            self.run_audit('--preflight', *flags)
+            self.run_audit(*flags)
+            self.assertEqual(dump.call_count, 2)
+            self.assertEqual(dump.call_args.args[0][-1], self.root / 'fs/dcache.o')
+            for bad in [asm.replace('48', '96'), asm.replace('dput', 'other'), asm + asm,
+                        asm.replace('lockref_mark_dead', '__dentry_kill'), asm + ' T __preempt_count_dec_and_test\n']:
+                dump.return_value = bad
+                with self.subTest(dump=bad), self.assertRaisesRegex(SystemExit, 'expected compact dput'):
+                    self.run_audit('--preflight', *flags)
+        for bad, reason in [(good.replace(advisor, ''), 'MLGO advisor'),
+                            (good.replace('minsize', 'optsize'), 'function attribute'),
+                            (good.replace('dput:', 'dget:'), 'function attribute'),
+                            (good.replace('alwaysinline', 'noinline'), 'function attribute'),
+                            (good.replace('-mno-global-merge', ''), 'global merge'),
+                            (good.replace('-c -o', '-mglobal-merge -c -o'), 'global merge'),
+                            (good.replace('-c -o', '-mllvm -enable-global-merge=true -c -o'), 'global merge')]:
+            self.save(audit.DCACHE_CMD, bad)
+            for scope in (('--preflight',), ()):
+                with self.subTest(command=bad), self.assertRaisesRegex(SystemExit, reason):
+                    self.run_audit(*scope, *flags)
+        self.save(audit.DCACHE_CMD, good)
+        self.save('mm/.slub.o.cmd', self.producer('mm/slub', advisor + ' -mno-global-merge'))
+        with self.assertRaisesRegex(SystemExit, 'misplaced global merge'):
+            self.run_audit('--preflight', *flags)
 
     def test_page_allocator_mlgo_needs_separate_pcp_drain(self):
         flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')

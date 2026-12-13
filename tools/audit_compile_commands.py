@@ -63,15 +63,16 @@ def llvm_arguments(args, tool):
 FAIR_CMD = 'kernel/sched/.fair.o.cmd'
 F2FS_NAMEI_CMD = 'fs/f2fs/.namei.o.cmd'
 PAGE_ALLOC_CMD = 'mm/.page_alloc.o.cmd'
-MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache',
+DCACHE_CMD = 'fs/.dcache.o.cmd'
+MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', DCACHE_CMD: 'fs/dcache',
               FAIR_CMD: 'kernel/sched/fair', F2FS_NAMEI_CMD: 'fs/f2fs/namei', PAGE_ALLOC_CMD: 'mm/page_alloc'}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 SYSCALL_CMD = 'arch/arm64/kernel/.syscall.o.cmd'
+RCU_CMD = 'kernel/rcu/.tree.o.cmd'
 IR_OPTIONS = ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
-NOINLINE = {'rcu_read_unlock_special': ('kernel/rcu/tree', '__rcu_read_unlock'),
-            'free_pcppages_bulk': (MLGO_UNITS[PAGE_ALLOC_CMD], 'free_unref_folios')}
-OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall',
-                'kernel/rcu/.tree.o.cmd': 'kernel/rcu/tree'}
+NOINLINE = {'rcu_read_unlock_special': (RCU_CMD, '__rcu_read_unlock'),
+            'free_pcppages_bulk': (PAGE_ALLOC_CMD, 'free_unref_folios')}
+OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall', RCU_CMD: 'kernel/rcu/tree'}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
 BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
@@ -79,15 +80,17 @@ THREAD_NEW = f'_RNvMs2_Nt{BINDER_TARGET}6threadNtB5_6Thread3new'
 THREAD_LOOKUP = f'_RNvMs4_Nt{BINDER_TARGET}7processNtB5_7Process18get_current_thread'
 
 
-def check_object_flags(mlgo, syscall, noinline, thread_cold, relative, wrappers, tool, args, llvm, profile, common_llvm):
+def check_object_flags(mlgo, syscall, attributes, relative, wrappers, tool, args, llvm, profile, common_llvm):
     unit = OBJECT_UNITS.get(relative)
     overrides = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                  ('force-attribute', 'force-remove-attribute', 'forceattrs-csv-path')]
-    expected = ['-force-attribute=' + name + ':noinline' for name in noinline if NOINLINE[name][0] == unit]
-    if thread_cold and relative == BINDER_CMD and tool == 'rustc':
-        expected = ['-force-attribute=' + THREAD_NEW + ':cold']
+    expected = ['-force-attribute=' + attr for attr in attributes.get((relative, tool), ())]
     if overrides != expected:
         return 'missing, duplicate or misplaced function attribute'
+    merge = [arg for arg in args if arg in ('-mglobal-merge', '-mno-global-merge')]
+    if (merge != (['-mno-global-merge'] if relative == DCACHE_CMD and expected else [])
+            or any('global-merge' in flag.partition('=')[0] for flag in llvm)):
+        return 'missing, duplicate or misplaced global merge policy'
     advisors = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                 ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
     if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
@@ -134,7 +137,8 @@ def check_object_flags(mlgo, syscall, noinline, thread_cold, relative, wrappers,
 
 def audit_noinline(root, toolchain, name):
     # LLVM 遇到未匹配的函数名不报错。核对指定调用者的直接调用，不能仅凭同名符号放行。
-    unit, caller = NOINLINE[name]
+    cmd, caller = NOINLINE[name]
+    unit = OBJECT_UNITS[cmd]
     text = subprocess.check_output([pathlib.Path(toolchain) / 'bin/llvm-objdump', '-dr',
                                     '--disassemble-symbols=' + caller, root / (unit + '.o')],
                                    text=True, timeout=30)
@@ -143,6 +147,18 @@ def audit_noinline(root, toolchain, name):
     if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != [caller]
             or sum(target in symbols for target in targets) != 1):
         raise SystemExit(f'{unit}.o: expected one direct call from {caller} to {name}')
+
+
+def audit_dput(root, toolchain):
+    # 只核对本策略依赖的帧和调用边，不固定指令地址或整个函数的字节。
+    text = subprocess.check_output([pathlib.Path(toolchain) / 'bin/llvm-objdump', '-tdr', '--no-print-imm-hex',
+                                    '--disassemble-symbols=dput', root / 'fs/dcache.o'], text=True, timeout=30)
+    frames = re.findall(r'\bstp\s+x29, x30, \[sp, #-(\d+)\]!', text)
+    calls = re.findall(r'^\s*[0-9a-f]+:\s+R_AARCH64_CALL26[ \t]+(\S+)[ \t]*$', text, re.M)
+    if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != ['dput'] or frames != ['48']
+            or calls.count('lockref_put_return') != 1 or calls.count('lockref_mark_dead') != 1
+            or '__preempt_count_dec_and_test' in text):
+        raise SystemExit('fs/dcache.o: expected compact dput with inline preemption check and destruction')
 
 
 def audit_thread_creation(root, toolchain):
@@ -256,6 +272,9 @@ def main():
         if name not in NOINLINE or name in noinline:
             raise SystemExit('unknown or duplicate noinline function')
         noinline.append(name)
+    dput = scope[-1:] == ['--dput-compact']
+    if dput:
+        scope.pop()
     syscall = scope[-1:] == ['--syscall-ir-profile']
     if syscall:
         scope.pop()
@@ -272,6 +291,8 @@ def main():
         raise SystemExit('noinline requires fair MLGO')
     if syscall and not fair:
         raise SystemExit('syscall IR profile requires fair MLGO')
+    if dput and not fair:
+        raise SystemExit('compact dput requires fair MLGO')
     if f2fs_namei and not fair:
         raise SystemExit('F2FS namei MLGO requires fair MLGO')
     if fair:
@@ -298,6 +319,14 @@ def main():
     expected_layout = shlex.split(layout_flags)
     expected_autofdo = shlex.split(autofdo_flags)
     common_llvm = expected_layout + expected_autofdo
+    attributes = collections.defaultdict(list)
+    for name in reversed(noinline):
+        cmd, _ = NOINLINE[name]
+        attributes[cmd, 'clang'].append(name + ':noinline')
+    if thread_cold:
+        attributes[BINDER_CMD, 'rustc'] = [THREAD_NEW + ':cold']
+    if dput:
+        attributes[DCACHE_CMD, 'clang'] = ['dput:minsize', '__preempt_count_dec_and_test:alwaysinline']
     rows, issues = [], []
     counts = collections.Counter()
     required = {
@@ -345,7 +374,7 @@ def main():
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
                 enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei, PAGE_ALLOC_CMD: page_alloc}.get(relative, mlgo)
-                issue = check_object_flags(enabled, syscall, noinline, thread_cold, relative, tokens[:compiler],
+                issue = check_object_flags(enabled, syscall, attributes, relative, tokens[:compiler],
                                            tool, args, llvm, profile, common_llvm)
                 if issue:
                     issues.append(relative + ': ' + issue)
@@ -446,6 +475,8 @@ def main():
         raise SystemExit('\n'.join(issues))
     for name in noinline:
         audit_noinline(root, toolchain, name)
+    if dput:
+        audit_dput(root, toolchain)
     if binder and not scope:
         try:
             audit_binder(root, toolchain, profile, audit_dir)
