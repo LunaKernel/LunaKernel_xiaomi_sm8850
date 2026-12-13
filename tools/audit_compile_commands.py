@@ -65,12 +65,19 @@ MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache',
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 SYSCALL_CMD = 'arch/arm64/kernel/.syscall.o.cmd'
 IR_OPTIONS = ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
-OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall'}
+NOINLINE = {'rcu_read_unlock_special': ('kernel/rcu/tree', '__rcu_read_unlock')}
+OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall',
+                'kernel/rcu/.tree.o.cmd': 'kernel/rcu/tree'}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
 
 
-def check_object_flags(mlgo, syscall, relative, wrappers, tool, args, llvm, profile, common_llvm):
+def check_object_flags(mlgo, syscall, noinline, relative, wrappers, tool, args, llvm, profile, common_llvm):
     unit = OBJECT_UNITS.get(relative)
+    overrides = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
+                 ('force-attribute', 'force-remove-attribute', 'forceattrs-csv-path')]
+    expected = ['-force-attribute=' + name + ':noinline' for name in noinline if NOINLINE[name][0] == unit]
+    if overrides != expected:
+        return 'missing, duplicate or misplaced function attribute'
     advisors = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                 ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
     if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
@@ -108,9 +115,23 @@ def check_object_flags(mlgo, syscall, relative, wrappers, tool, args, llvm, prof
             or [a for a in args if a.startswith('-O')] != ['-O2']
             or [a for a in args if a.startswith('-fprofile-sample-use=')] != ['-fprofile-sample-use=' + profile]
             or '-mgeneral-regs-only' not in args or '-mno-general-regs-only' in args
-            or any(a.startswith(('@', '-Xclang', '-flto', '-emit-llvm', '-DMODULE', '-fno-profile-sample-use'))
+            or any(a.startswith(('@', '-Xclang', '-flto', '-emit-llvm', '-DMODULE', '-fno-profile-sample-use',
+                                 '-fno-inline'))
                    for a in args)):
         return 'invalid C producer'
+
+
+def audit_noinline(root, toolchain, name):
+    # LLVM 遇到未匹配的函数名不报错。核对指定调用者的直接调用，不能仅凭同名符号放行。
+    unit, caller = NOINLINE[name]
+    text = subprocess.check_output([pathlib.Path(toolchain) / 'bin/llvm-objdump', '-dr',
+                                    '--disassemble-symbols=' + caller, root / (unit + '.o')],
+                                   text=True, timeout=30)
+    targets = re.findall(r'^\s*[0-9a-f]+:\s+R_AARCH64_CALL26[ \t]+(\S+)[ \t]*$', text, re.M)
+    symbols = {prefix + name for prefix in ('', '.text.', '.text.hot.', '.text.unlikely.')}
+    if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != [caller]
+            or sum(target in symbols for target in targets) != 1):
+        raise SystemExit(f'{unit}.o: expected one direct call from {caller} to {name}')
 
 
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
@@ -205,6 +226,12 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    noinline = []
+    while scope and scope[-1].startswith('--noinline='):
+        name = scope.pop().partition('=')[2]
+        if name not in NOINLINE or name in noinline:
+            raise SystemExit('unknown or duplicate noinline function')
+        noinline.append(name)
     syscall = scope[-1:] == ['--syscall-ir-profile']
     if syscall:
         scope.pop()
@@ -212,6 +239,8 @@ def main():
     if f2fs_namei:
         scope.pop()
     fair = scope[-1:] == ['--fair-mlgo']
+    if noinline and not fair:
+        raise SystemExit('noinline requires fair MLGO')
     if syscall and not fair:
         raise SystemExit('syscall IR profile requires fair MLGO')
     if f2fs_namei and not fair:
@@ -281,7 +310,7 @@ def main():
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
                 enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei}.get(relative, mlgo)
-                issue = check_object_flags(enabled, syscall, relative, tokens[:compiler], tool, args, llvm,
+                issue = check_object_flags(enabled, syscall, noinline, relative, tokens[:compiler], tool, args, llvm,
                                            profile, common_llvm)
                 if issue:
                     issues.append(relative + ': ' + issue)
@@ -380,6 +409,8 @@ def main():
         print(kind, target, count)
     if issues:
         raise SystemExit('\n'.join(issues))
+    for name in noinline:
+        audit_noinline(root, toolchain, name)
     if binder and not scope:
         try:
             audit_binder(root, toolchain, profile, audit_dir)

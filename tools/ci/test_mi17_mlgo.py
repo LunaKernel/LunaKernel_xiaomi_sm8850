@@ -112,6 +112,12 @@ class MLGOTests(unittest.TestCase):
         macro = entry(extra="'-DNOTE=-regalloc-enable-advisor=release -falign-loops=16'")
         self.assertEqual(screen(macro)['mm/.filemap.o.cmd']['state'], 'candidate')
 
+    def test_forced_callee_is_not_a_blank_control(self):
+        opt = '-force-attribute=rcu_read_unlock_special:noinline'
+        item = screen(entry('kernel/rcu/tree', '-mllvm ' + opt))['kernel/rcu/.tree.o.cmd']
+        self.assertEqual((item['state'], item['mlgo']), ('mixed', ''))
+        self.assertIn(opt, item['reason'])
+
     def test_effective_opt_and_exceptions(self):
         for unit, extra, opt in [('lib/lz4/lz4_compress', '-O3', '-O3'), ('crypto/jitterentropy', '-O0', '-O0'),
                                  ('lib/lzo/lzo1x_decompress_safe', '', '-O2'),

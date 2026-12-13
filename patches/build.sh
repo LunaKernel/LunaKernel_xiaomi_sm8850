@@ -97,12 +97,18 @@ configure_binder_remap() {
 }
 
 configure_object_flags() {
-    local units='mm/slub.o fs/dcache.o' flags
+    local units='mm/slub.o fs/dcache.o' flags name target
     local base=${SM8850_SLUB_DCACHE_MLGO:?缺少 SLUB/dcache MLGO 开关}
     local fair=${SM8850_FAIR_MLGO:?缺少 fair MLGO 开关}
     local namei=${SM8850_F2FS_NAMEI_MLGO:?缺少 F2FS namei MLGO 开关}
     local syscall=${SM8850_SYSCALL_IR_PROFILE:?缺少 arm64 syscall 样本开关}
+    local -a noinline=()
     OBJECT_AUDIT_ARGS=()
+    if [ "${SM8850_NOINLINE:?缺少独立慢路径清单}" != 0 ]; then
+        [ "${fair}" = 1 ] || die "独立慢路径须叠加在 fair 基线上"
+        read -r -a noinline <<< "${SM8850_NOINLINE}"
+        [ "${noinline[*]}" = "${SM8850_NOINLINE}" ] || die "独立慢路径名称须以单空格分隔"
+    fi
     case "${syscall}:${fair}" in
         0:*|1:1) ;;
         *) die "arm64 syscall 样本开关只能为 0 或 1，启用须叠加在 fair 基线上" ;;
@@ -130,7 +136,16 @@ configure_object_flags() {
         flags+=' -mllvm -disable-layout-fsprofile-loader=true)'
         OBJECT_AUDIT_ARGS+=(--syscall-ir-profile)
     fi
-    MAKE_ARGS+=("CFLAGS_KERNEL=${flags}")
+    for name in "${noinline[@]}"; do
+        case "${name}" in
+            rcu_read_unlock_special) target=kernel/rcu/tree.o ;;
+            *) die "不支持的独立慢路径: ${name}" ;;
+        esac
+        [[ " ${OBJECT_AUDIT_ARGS[*]} " != *" --noinline=${name} "* ]] || die "重复的独立慢路径: ${name}"
+        flags+=' $(if $(filter '"${target}"',$@),-mllvm -force-attribute='"${name}"':noinline)'
+        OBJECT_AUDIT_ARGS+=("--noinline=${name}")
+    done
+    MAKE_ARGS+=('CFLAGS_KERNEL=$(strip '"${flags}"')')
 }
 
 verify_autofdo_compile_commands() {
@@ -1956,7 +1971,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/sched/fair.o mm/filemap.o fs/f2fs/node.o fs/f2fs/namei.o \
+    kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o fs/f2fs/node.o fs/f2fs/namei.o \
     mm/slub.o fs/dcache.o arch/arm64/kernel/syscall.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight
 cp -f "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" \

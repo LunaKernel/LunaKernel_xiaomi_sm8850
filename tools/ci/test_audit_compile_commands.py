@@ -21,6 +21,9 @@ class CompilerAuditTests(unittest.TestCase):
     syscall_cmd = 'arch/arm64/kernel/.syscall.o.cmd'
     syscall_flags = ('-fno-split-machine-functions -mllvm -salvage-stale-profile=true '
                      '-mllvm -disable-ra-fsprofile-loader=true -mllvm -disable-layout-fsprofile-loader=true')
+    rcu = 'kernel/rcu/tree'
+    rcu_cmd = 'kernel/rcu/.tree.o.cmd'
+    rcu_flag = '-mllvm -force-attribute=rcu_read_unlock_special:noinline'
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -46,6 +49,7 @@ class CompilerAuditTests(unittest.TestCase):
         for record, unit in self.mlgo_units.items():
             self.save(record, self.producer(unit))
         self.save(self.syscall_cmd, self.producer(self.syscall))
+        self.save(self.rcu_cmd, self.producer(self.rcu))
         self.argv = ['audit', str(self.root), self.profile, 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
 
@@ -59,7 +63,7 @@ class CompilerAuditTests(unittest.TestCase):
     def save(self, name, cmd):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        units = {**self.mlgo_units, self.syscall_cmd: self.syscall}
+        units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu}
         target = units[name] + '.o' if name in units else 'obj'
         path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
 
@@ -166,19 +170,19 @@ class CompilerAuditTests(unittest.TestCase):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
         MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
-        SM8850_SYSCALL_IR_PROFILE=$5
+        SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6
         configure_object_flags
         echo "audit:${OBJECT_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
         '''
         (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o kernel/sched/fair.o '
                                             'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
-                                            'arch/arm64/kernel/syscall.o fs/syscall.o '
+                                            'arch/arm64/kernel/syscall.o fs/syscall.o kernel/rcu/tree.o fs/tree.o '
                                             'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, namei, binder_switch='1', syscall='0'):
-            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall]
+        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0'):
+            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline]
             return subprocess.run(args, cwd=self.root, capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
@@ -196,7 +200,19 @@ class CompilerAuditTests(unittest.TestCase):
                     'fs/f2fs/namei.o:' + (flags if namei == '1' else ''),
                     'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
                     'arch/arm64/kernel/syscall.o:' + (self.syscall_flags if syscall == '1' else ''),
-                    'fs/syscall.o:', 'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
+                    'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:',
+                    'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
+                if fair == '1':
+                    extra = probe(base, fair, namei, syscall=syscall, noinline='rcu_read_unlock_special')
+                    self.assertEqual(extra.returncode, 0, extra.stderr)
+                    expected = result.stdout.splitlines()
+                    expected[0] += ' --noinline=rcu_read_unlock_special'
+                    expected[expected.index('kernel/rcu/tree.o:')] += self.rcu_flag
+                    self.assertEqual(extra.stdout.splitlines(), expected)
+        for bad in ('unknown', '', ' ', 'rcu_read_unlock_special:alwaysinline', 'rcu_read_unlock_special\nx',
+                    'rcu_read_unlock_special rcu_read_unlock_special'):
+            self.assertNotEqual(probe('1', '1', '0', noinline=bad).returncode, 0)
+        self.assertNotEqual(probe('1', '0', '0', noinline='rcu_read_unlock_special').returncode, 0)
         for switches in [('1', '0', '0', '0'), ('1', '1', '0', '0'), ('1', '1', '1', '0'),
                          ('0', '0', '0', '1', '1'), ('1', '0', '0', '1', '1'), ('1', '1', '0', '1', '2'),
                          ('2', '0', '0'), ('0', '1', '0'), ('1', '2', '0'), ('1', '0', '1'), ('1', '1', '2')]:
@@ -284,6 +300,49 @@ class CompilerAuditTests(unittest.TestCase):
                     'clang -fno-split-machine-functions other.c -o other.o']:
             self.save('other/.leak.o.cmd', bad)
             with self.assertRaisesRegex(SystemExit, 'misplaced syscall IR profile'):
+                self.run_audit(*flags)
+
+    def test_noinline_needs_one_direct_call_and_only_on_rcu_producer(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--noinline=rcu_read_unlock_special')
+        with self.assertRaisesRegex(SystemExit, 'requires fair'):
+            self.run_audit('--preflight', *flags[:2], flags[-1])
+        for bad in (flags[-1], '--noinline=unknown'):
+            with self.assertRaisesRegex(SystemExit, 'unknown or duplicate'):
+                self.run_audit('--preflight', *flags, bad)
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
+        for bad in ('', self.rcu_flag + ' ' + self.rcu_flag, self.rcu_flag.replace('special', 'other'),
+                    self.rcu_flag.replace('noinline', 'alwaysinline'), '-mllvm -force-attribute=noinline',
+                    self.rcu_flag + ' -mllvm -force-remove-attribute=rcu_read_unlock_special:noinline'):
+            self.save(self.rcu_cmd, self.producer(self.rcu, bad))
+            for scope in [('--preflight',), ()]:
+                with self.subTest(bad=bad, scope=scope), self.assertRaisesRegex(SystemExit, 'function attribute'):
+                    self.run_audit(*scope, *flags)
+        self.save(self.rcu_cmd, self.producer(self.rcu, self.rcu_flag))
+        with self.assertRaisesRegex(SystemExit, 'function attribute'):
+            self.run_audit('--preflight', *flags[:-1])
+        self.save(audit.BINDER_CMD, '; '.join(self.binder_stages()))
+        label = '0000000000000004 <__rcu_read_unlock>:\n'
+        call = '  000000000000002c: R_AARCH64_CALL26 .text.hot.rcu_read_unlock_special\n'
+        with mock.patch.object(audit, 'audit_binder'), \
+                mock.patch.object(audit.subprocess, 'check_output', return_value=label + call) as dump:
+            self.run_audit('--preflight', *flags)
+            self.run_audit(*flags)
+            self.assertEqual(dump.call_count, 2)
+            self.assertEqual(dump.call_args.args[0][-2:], ['--disassemble-symbols=__rcu_read_unlock',
+                                                          self.root / 'kernel/rcu/tree.o'])
+            for text in (label, label + call * 2, label + call.rstrip() + '.cold',
+                         label.replace('unlock', 'lock') + call, label + call.replace('CALL26', 'JUMP26')):
+                dump.return_value = text
+                with self.assertRaisesRegex(SystemExit, 'expected one direct call'):
+                    self.run_audit('--preflight', *flags)
+        for bad in [self.rust + ' -Cllvm-args=--force-attribute=x:noinline src.rs',
+                    self.clang + ' -mllvm=-force-attribute=rcu_read_unlock_special:noinline src.bc',
+                    'clang -mllvm -forceattrs-csv-path=attrs.csv runner.c -o runner',
+                    self.producer('fs/tree', self.rcu_flag)]:
+            self.save('fs/.tree.o.cmd', bad)
+            with self.assertRaisesRegex(SystemExit, 'misplaced function attribute'):
                 self.run_audit(*flags)
 
     def test_binder_final_uses_current_rustc_ir_remarks_and_profile(self):

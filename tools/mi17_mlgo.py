@@ -90,6 +90,8 @@ def classify(row, group, unit):
     opt = next((a for a in reversed(driver) if a.startswith('-O')), '')
     advisors = {'regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner'}
     mlgo = [a for a in llvm if a.lstrip('-').partition('=')[0] in advisors]
+    attrs = [a for a in llvm if a.lstrip('-').partition('=')[0] in
+             ('force-attribute', 'force-remove-attribute', 'forceattrs-csv-path')]
     align = [a for a in driver if a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4']
     align += [a for a in llvm if 'align' in a.partition('=')[0]]
     names = [a.lstrip('-').partition('=')[0] for a in mlgo + align]
@@ -113,8 +115,9 @@ def classify(row, group, unit):
     special = ('-flto', '-mcpu=', '-funroll-', '-fno-unroll-', '-fno-profile-sample-use',
                '-fno-inline', '-mstrict-align', '-mno-unaligned-access', '-emit-llvm', '-Xclang')
     reasons.extend(a for a in driver if a.startswith(special))
-    if mlgo or align:
+    if mlgo or align or attrs:
         state = 'mixed'
+        reasons.extend(attrs)
         reasons.append('existing experiment; not a control')
     elif reasons:
         state = 'special'
