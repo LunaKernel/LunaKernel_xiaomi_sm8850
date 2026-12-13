@@ -99,13 +99,22 @@ configure_binder_remap() {
 configure_mlgo() {
     local units='mm/slub.o fs/dcache.o'
     MLGO_AUDIT_ARGS=()
-    case "${SM8850_SLUB_DCACHE_MLGO:?缺少 SLUB/dcache MLGO 开关}:${SM8850_FAIR_MLGO:?缺少 fair MLGO 开关}" in
-        0:0) return 0 ;;
-        1:0) MLGO_AUDIT_ARGS=(--slub-dcache-mlgo) ;;
-        1:1) MLGO_AUDIT_ARGS=(--slub-dcache-mlgo --fair-mlgo)
-             units+=' kernel/sched/fair.o' ;;
-        *) die "MLGO 开关只能为 0 或 1，fair 须叠加在 SLUB/dcache 基线上" ;;
+    local base=${SM8850_SLUB_DCACHE_MLGO:?缺少 SLUB/dcache MLGO 开关}
+    local fair=${SM8850_FAIR_MLGO:?缺少 fair MLGO 开关}
+    local futex=${SM8850_FUTEX_SYSCALLS_MLGO:?缺少 futex 入口 MLGO 开关}
+    case "${base}:${fair}:${futex}" in
+        0:0:0) return 0 ;;
+        1:0:0|1:1:0|1:1:1) MLGO_AUDIT_ARGS=(--slub-dcache-mlgo) ;;
+        *) die "MLGO 开关只能按 SLUB/dcache、fair、futex 入口顺序逐层启用（0 或 1）" ;;
     esac
+    if [ "${fair}" = 1 ]; then
+        units+=' kernel/sched/fair.o'
+        MLGO_AUDIT_ARGS+=(--fair-mlgo)
+    fi
+    if [ "${futex}" = 1 ]; then
+        units+=' kernel/futex/syscalls.o'
+        MLGO_AUDIT_ARGS+=(--futex-syscalls-mlgo)
+    fi
     [ "${RUST_BINDER_REMAP}" = 1 ] || die "MLGO 须叠加在 Binder 映射基线上"
     # 递归 make 在编译规则内展开完整目标名，不向其他同名对象或 Rust 后端传参。
     MAKE_ARGS+=('CFLAGS_KERNEL=$(if $(filter '"${units}"',$@),-mllvm -regalloc-enable-advisor=release)')
@@ -1934,7 +1943,8 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/sched/fair.o mm/filemap.o fs/f2fs/node.o mm/slub.o fs/dcache.o -j"${BUILD_JOBS}"
+    kernel/sched/fair.o kernel/futex/syscalls.o mm/filemap.o fs/f2fs/node.o \
+    mm/slub.o fs/dcache.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight
 cp -f "${AUDIT_DIR}/autofdo-compile-commands.current.tsv" \
     "${AUDIT_DIR}/autofdo-compile-commands.preflight.tsv"

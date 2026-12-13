@@ -58,8 +58,10 @@ def llvm_arguments(args, tool):
     return result
 
 
+BASE_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
 FAIR_CMD = 'kernel/sched/.fair.o.cmd'
-MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache', FAIR_CMD: 'kernel/sched/fair'}
+FUTEX_CMD = 'kernel/futex/.syscalls.o.cmd'
+MLGO_UNITS = {**BASE_UNITS, FAIR_CMD: 'kernel/sched/fair', FUTEX_CMD: 'kernel/futex/syscalls'}
 MLGO_OUTPUTS = {unit + '.o' for unit in MLGO_UNITS.values()}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 
@@ -185,14 +187,23 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    enabled_units = set()
+    futex = scope[-1:] == ['--futex-syscalls-mlgo']
+    if futex:
+        scope.pop()
+        enabled_units.add(FUTEX_CMD)
     fair = scope[-1:] == ['--fair-mlgo']
+    if futex and not fair:
+        raise SystemExit('futex syscalls MLGO requires fair MLGO')
     if fair:
         scope.pop()
+        enabled_units.add(FAIR_CMD)
     mlgo = scope[-1:] == ['--slub-dcache-mlgo']
     if fair and not mlgo:
         raise SystemExit('fair MLGO requires SLUB/dcache MLGO')
     if mlgo:
         scope.pop()
+        enabled_units.update(BASE_UNITS)
     binder = scope[-1:] == ['--binder-remap']
     if mlgo and not binder:
         raise SystemExit('SLUB/dcache MLGO requires Binder remap')
@@ -249,7 +260,7 @@ def main():
                 target = last(args, '--target=').removeprefix('--target=') or 'host'
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
-                enabled = fair if relative == FAIR_CMD else mlgo
+                enabled = relative in enabled_units
                 issue = check_mlgo(enabled, relative, tokens[:compiler], tool, args, llvm, profile)
                 if issue:
                     issues.append(relative + ': ' + issue)
