@@ -73,6 +73,8 @@ python3 tools/mi17_bench.py --window-contrast --compare "${BASE[@]}" --new "${NE
 python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 ```
 
+**同启动复采只看漂移。** 两组 `window` 分别用 `--summarize` 校验，核对启动身份、探针和控制器摘要，列出开机时长与温区。不要把同启动两组当作跨启动复现；温差超限时只并列描述，不更新基线。按[指标取舍](PERFORMANCE.md#指标取舍)区分主判据、保护项和诊断项。
+
 累计成本中的 `slow` 按各组自己的批次单位成本中位数 × 1.25 统计。可比路径另列 `slow_vs_base`：用同一核、测试和指标的基线阈值统计新组超限批次，识别整组变慢但组内离群减少的情况。两者都不剔除批次，不替代累计成本或请求尾延迟。
 
 **[离线敏感性复核](../tools/mi17_sensitivity.py)。** `window`、`paths`、`peer` 每组五份原始 JSON，按[基线索引](PERFORMANCE.md#滚动基线)选组。先输出常规对照。追加的 `raw`、`limited`、`omit` 是**成本变化，正值为变慢**。
@@ -94,7 +96,7 @@ python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${HIST[@]}" --ol
 | [paths](../tools/mi17_paths.h) | `MI17_PATHS` / `luna-mi17-paths-v1` | 只读查找：每批 128 个新名字首次/重复 ENOENT，热命中作对照；VMA 拆合按一对 `mprotect`、销毁按整片 `munmap` 计。不清缓存，不能推定内核命中次数或异步回收成本。 |
 | [fixed / dynamic](../tools/mi17_bench.c) | 无 / `luna-mi17-bench-v2` | 定频综合负载或自然调频子集。定频含[内存与文件](../tools/mi17_memory.h)测试，对自身页换出、匿名 F2FS 临时写入每进程 3296 KiB，非持续压力或闪存吞吐。 |
 | [diag](../tools/mi17_diag.h) | `MI17_DIAGNOSTICS` / `luna-mi17-diag-v1` | 前序负载、普通与强对象事务；匿名 F2FS 每进程写入 1856 KiB。配对差为左减右，正值较慢；`ref_acks=0` 不证明覆盖确认路径。 |
-| [peer](../tools/mi17_peer.h) | `MI17_PEER` / `luna-mi17-peer-v1` | 同/跨簇 futex 往返，两端 CPU 在同批相加，不代表 Binder 服务端。 |
+| [peer](../tools/mi17_peer.h) | `MI17_PEER` / `luna-mi17-peer-v1` | 分列同簇、跨簇 futex 往返 wall 和尾延迟。逐进程核对 `Σ(调用端 CPU + 对端 CPU) / Σwall`，只作诊断，不代表 Binder 服务端。 |
 | [ui](../tools/mi17_ui.py) | 无需编译 | 另获强停设置、回桌面和滑动授权，恢复原策略后运行；解锁、竖屏、无通话或浮窗。只比较明确 HOT 的热启，帧完成时间不等于上屏时间。 |
 
 ```bash
