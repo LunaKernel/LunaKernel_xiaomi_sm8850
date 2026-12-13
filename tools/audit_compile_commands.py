@@ -59,7 +59,9 @@ def llvm_arguments(args, tool):
 
 
 FAIR_CMD = 'kernel/sched/.fair.o.cmd'
-MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache', FAIR_CMD: 'kernel/sched/fair'}
+F2FS_NAMEI_CMD = 'fs/f2fs/.namei.o.cmd'
+MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache',
+              FAIR_CMD: 'kernel/sched/fair', F2FS_NAMEI_CMD: 'fs/f2fs/namei'}
 MLGO_OUTPUTS = {unit + '.o' for unit in MLGO_UNITS.values()}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 
@@ -185,7 +187,12 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    f2fs_namei = scope[-1:] == ['--f2fs-namei-mlgo']
+    if f2fs_namei:
+        scope.pop()
     fair = scope[-1:] == ['--fair-mlgo']
+    if f2fs_namei and not fair:
+        raise SystemExit('F2FS namei MLGO requires fair MLGO')
     if fair:
         scope.pop()
     mlgo = scope[-1:] == ['--slub-dcache-mlgo']
@@ -249,7 +256,7 @@ def main():
                 target = last(args, '--target=').removeprefix('--target=') or 'host'
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
-                enabled = fair if relative == FAIR_CMD else mlgo
+                enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei}.get(relative, mlgo)
                 issue = check_mlgo(enabled, relative, tokens[:compiler], tool, args, llvm, profile)
                 if issue:
                     issues.append(relative + ': ' + issue)

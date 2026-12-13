@@ -15,7 +15,8 @@ import mi17_binder as binder
 
 class CompilerAuditTests(unittest.TestCase):
     baseline_units = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
-    mlgo_units = {**baseline_units, 'kernel/sched/.fair.o.cmd': 'kernel/sched/fair'}
+    mlgo_units = {**baseline_units, 'kernel/sched/.fair.o.cmd': 'kernel/sched/fair',
+                  'fs/f2fs/.namei.o.cmd': 'fs/f2fs/namei'}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -155,46 +156,59 @@ class CompilerAuditTests(unittest.TestCase):
     def test_mlgo_make_scope_and_rollback(self):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
-        MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 RUST_BINDER_REMAP=$3
+        MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
         configure_mlgo
         echo "audit:${MLGO_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
         '''
         (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o kernel/sched/fair.o '
+                                            'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
                                             'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, binder_switch='1'):
-            return subprocess.run(['bash', '-c', script, 'probe', base, fair, binder_switch], cwd=self.root,
+        def probe(base, fair, namei, binder_switch='1'):
+            return subprocess.run(['bash', '-c', script, 'probe', base, fair, namei, binder_switch], cwd=self.root,
                                   capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
-        for base, fair, arg in [('0', '0', ''), ('1', '0', '--slub-dcache-mlgo'),
-                                ('1', '1', '--slub-dcache-mlgo --fair-mlgo')]:
-            result = probe(base, fair)
+        for base, fair, namei, arg in [('0', '0', '0', ''), ('1', '0', '0', '--slub-dcache-mlgo'),
+                                       ('1', '1', '0', '--slub-dcache-mlgo --fair-mlgo'),
+                                       ('1', '1', '1', '--slub-dcache-mlgo --fair-mlgo --f2fs-namei-mlgo')]:
+            result = probe(base, fair, namei)
             self.assertEqual(result.returncode, 0, result.stderr)
             opt = flags if base == '1' else ''
             self.assertEqual(result.stdout.splitlines(), ['audit:' + arg, 'mm/slub.o:' + opt,
                              'fs/dcache.o:' + opt, 'kernel/sched/fair.o:' + (flags if fair == '1' else ''),
+                             'fs/f2fs/namei.o:' + (flags if namei == '1' else ''),
+                             'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
                              'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
-        for switches in [('1', '0', '0'), ('1', '1', '0'), ('2', '0'), ('0', '1'), ('1', '2')]:
+        for switches in [('1', '0', '0', '0'), ('1', '1', '0', '0'), ('1', '1', '1', '0'),
+                         ('2', '0', '0'), ('0', '1', '0'), ('1', '2', '0'), ('1', '0', '1'), ('1', '1', '2')]:
             self.assertNotEqual(probe(*switches).returncode, 0)
 
     def test_mlgo_requires_exact_producers_on_top_of_binder(self):
-        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--f2fs-namei-mlgo')
         opt = '-mllvm -regalloc-enable-advisor=release'
         with self.assertRaisesRegex(SystemExit, 'requires Binder'):
             self.run_audit('--preflight', flags[1])
         with self.assertRaisesRegex(SystemExit, 'requires SLUB/dcache'):
             self.run_audit('--preflight', flags[0], flags[2])
+        with self.assertRaisesRegex(SystemExit, 'requires fair'):
+            self.run_audit('--preflight', *flags[:2], flags[3])
         for record, unit in self.baseline_units.items():
             self.save(record, self.producer(unit, opt))
         self.run_audit('--preflight', *flags[:2])
         with self.assertRaisesRegex(SystemExit, 'fair.o.cmd: missing'):
-            self.run_audit('--preflight', *flags)
+            self.run_audit('--preflight', *flags[:3])
         self.save('kernel/sched/.fair.o.cmd', self.producer('kernel/sched/fair', opt))
         with self.assertRaisesRegex(SystemExit, 'fair.o.cmd: .*misplaced MLGO'):
             self.run_audit('--preflight', *flags[:2])
+        self.run_audit('--preflight', *flags[:3])
+        with self.assertRaisesRegex(SystemExit, 'namei.o.cmd: missing'):
+            self.run_audit('--preflight', *flags)
+        self.save('fs/f2fs/.namei.o.cmd', self.producer('fs/f2fs/namei', opt))
+        with self.assertRaisesRegex(SystemExit, 'namei.o.cmd: .*misplaced MLGO'):
+            self.run_audit('--preflight', *flags[:3])
         self.run_audit('--preflight', *flags)
         with self.assertRaisesRegex(SystemExit, 'misplaced MLGO'):
             self.run_audit('--preflight', flags[0])
@@ -238,7 +252,7 @@ class CompilerAuditTests(unittest.TestCase):
             for record, unit in self.mlgo_units.items():
                 self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
             run.side_effect = [ir, profile]
-            self.run_audit('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo')
+            self.run_audit('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--f2fs-namei-mlgo')
         self.assertEqual(run.call_args_list[1].args[0][1], self.root / (audit.BINDER_UNIT + '.bc'))
         output = (self.root / 'binder-autofdo.current.tsv').read_text()
         self.assertEqual(len(binder.tsv_rows(mapping, output, [remarks])), 9)
