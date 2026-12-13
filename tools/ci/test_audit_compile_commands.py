@@ -33,7 +33,8 @@ class CompilerAuditTests(unittest.TestCase):
     lse_flags = '-mllvm -disable-ra-fsprofile-loader=true -mllvm -disable-layout-fsprofile-loader=true'
     lock_units = {'kernel/locking/.mutex.o.cmd': 'kernel/locking/mutex',
                   'kernel/locking/.rwsem.o.cmd': 'kernel/locking/rwsem',
-                  'lib/.lockref.o.cmd': 'lib/lockref'}
+                  'lib/.lockref.o.cmd': 'lib/lockref',
+                  'kernel/locking/.spinlock.o.cmd': 'kernel/locking/spinlock'}
 
     def layout_flags(self, unit):
         return ('-fno-split-machine-functions ' if unit == 'lib/lockref' else '') + self.lse_flags
@@ -243,6 +244,7 @@ class CompilerAuditTests(unittest.TestCase):
                                             'arch/arm64/kernel/syscall.o fs/syscall.o kernel/rcu/tree.o fs/tree.o '
                                             'mm/page_alloc.o fs/page_alloc.o kernel/locking/mutex.o fs/mutex.o '
                                             'kernel/locking/rwsem.o fs/rwsem.o lib/lockref.o fs/lockref.o '
+                                            'kernel/locking/spinlock.o fs/spinlock.o kernel/locking/qspinlock.o '
                                             'kernel/sched/core.o fs/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
@@ -270,6 +272,7 @@ class CompilerAuditTests(unittest.TestCase):
                     'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:', 'mm/page_alloc.o:', 'fs/page_alloc.o:',
                     'kernel/locking/mutex.o:', 'fs/mutex.o:',
                     'kernel/locking/rwsem.o:', 'fs/rwsem.o:', 'lib/lockref.o:', 'fs/lockref.o:',
+                    'kernel/locking/spinlock.o:', 'fs/spinlock.o:', 'kernel/locking/qspinlock.o:',
                     'kernel/sched/core.o:', 'fs/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
                 if fair == '1':
                     extra = probe(base, fair, namei, syscall=syscall, noinline='rcu_read_unlock_special')
@@ -298,7 +301,7 @@ class CompilerAuditTests(unittest.TestCase):
                     expected[expected.index('kernel/sched/core.o:')] += self.migrate_flag
                     self.assertEqual(migrate.stdout.splitlines(), expected)
                     locks = probe(base, fair, namei, syscall=syscall, page='1', dput='1', migrate='1',
-                                  lse='mutex rwsem lockref',
+                                  lse='mutex rwsem lockref spinlock',
                                   noinline='rcu_read_unlock_special free_pcppages_bulk')
                     self.assertEqual(locks.returncode, 0, locks.stderr)
                     for unit in self.lock_units.values():
@@ -556,7 +559,8 @@ class CompilerAuditTests(unittest.TestCase):
         asm = ('0004 <mutex_lock>:\n  8: 1400000d b 0x3c\n  c: c8e97c28 casa x9, x8, [x1]\n'
                '  20: d65f0bff retaa\n  3c: c85ffc29 ldaxr x9, [x1]\n  44: c80b7c28 stxr w11, x8, [x1]\n'
                '00e8 <mutex_unlock>:\n  fc: 1400001d b 0x170\n 108: c8a8fc09 casl x8, x9, [x0]\n'
-               ' 120: d65f0bff retaa\n 178: c85f7c08 ldxr x8, [x0]\n 184: c80afc09 stlxr w10, x9, [x0]\n')
+               ' 120: d65f0bff retaa\n 170: aa1f03ea mov x10, xzr\n'
+               ' 178: c85f7c08 ldxr x8, [x0]\n 184: c80afc09 stlxr w10, x9, [x0]\n')
         with mock.patch.object(audit, 'audit_binder'), \
                 mock.patch.object(audit.subprocess, 'check_output', return_value=asm) as dump:
             self.run_audit('--preflight', *flags)
@@ -564,6 +568,8 @@ class CompilerAuditTests(unittest.TestCase):
             self.assertEqual(dump.call_count, 2)
             self.assertEqual(dump.call_args.args[0][-1], self.root / 'kernel/locking/mutex.o')
             for bad in (asm + asm, asm.replace('casa', 'cas'), asm.replace('stlxr', 'stxr'),
+                        asm.replace('b 0x170', 'b 0x184'), asm.replace('b 0x3c', 'b 0xc'),
+                        asm.replace('170: aa1f03ea mov x10, xzr', '170: 14000005 b 0x184'),
                         asm.replace('c: c8e97c28', 'c: 14000003 b 0x18\n  18: c8e97c28')):
                 dump.return_value = bad
                 with self.assertRaisesRegex(SystemExit, 'LSE'):

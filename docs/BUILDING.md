@@ -60,12 +60,13 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **恢复任务迁移。** `SM8850_MIGRATE_COMPACT=1` 只给 `kernel/sched/core.o` 加 `migrate_enable:optsize`，不对整个调度核心做尺寸优化。两阶段都核对 64 B 帧以及到 `__set_cpus_allowed_ptr`、`preempt_schedule` 的直接调用。复核时计入亲和性恢复包装器，比较其他亲和性设置入口和 vendor hook；不把整个被调函数标为 `noinline`。
 
-**锁的 LSE 布局。** `SM8850_LSE_LAYOUT='mutex rwsem lockref'` 按对象名独立启停，跳过寄存器分配和块布局前的机器样本重载，不重匹配 IR，不加 MLGO。单项回退移除对象名，全部关闭写 `0`。
+**锁的 LSE 布局。** `SM8850_LSE_LAYOUT='mutex rwsem lockref spinlock'` 按对象名独立启停，跳过寄存器分配和块布局前的机器样本重载，不重匹配 IR，不加 MLGO。单项回退移除对象名，全部关闭写 `0`。
 
 - `kernel/locking/` 下的 `mutex.o`、`rwsem.o` 保留冷热拆分。拆分前仍会重载，最终块权重不能倒推布局时的权重。检查 `mutex_lock`、`mutex_unlock`、`down_read_trylock`、`down_write`、`up_read`、`up_write`。
 - `lib/lockref.o` 另加 `-fno-split-machine-functions`，否则成功取引用仍会绕到冷段。检查 `lockref_get`、`lockref_get_not_dead`、`lockref_get_not_zero`、`lockref_put_return`，保持 relaxed 比较交换。
+- `kernel/locking/spinlock.o` 保留冷热拆分，不含 `qspinlock.o`。检查 `_raw_spin_trylock`、`_raw_spin_lock`、`_raw_spin_lock_irqsave` 和 `_raw_read_lock_irqsave`、`_raw_read_unlock_irqrestore`，另对照普通中断屏蔽与优先级屏蔽两种路径。
 
-两阶段均检查实际参数和上述入口的 LSE 与 LL/SC 顺序。复核成品时，按 `__alt_instructions` 中指向 `alt_cb_patch_nops` 的 LSE 记录把对应的 `b` 视作 `nop`，并保留未替换对照；另查 vendor 静态键、竞争慢路径和引用重试上界。
+两阶段均检查实际参数、上述入口的 LSE 顺序及跳转目标中的 LL/SC 指令。复核成品时，按 `__alt_instructions` 中指向 `alt_cb_patch_nops` 的 LSE 记录把对应的 `b` 视作 `nop`，并保留未替换对照；另查 vendor 静态键、竞争慢路径和引用重试上界。
 
 **回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE`、`RUST_BINDER_THREAD_COLD`、`SM8850_DPUT_COMPACT`、`SM8850_MIGRATE_COMPACT` 和 `SM8850_LSE_LAYOUT` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
 

@@ -181,7 +181,7 @@ configure_object_flags() {
     # 保留 IR 样本和 LL/SC 回退。仅 lockref 的成功路径还会被拆到冷段。
     for name in "${lse[@]}"; do
         case "${name}" in
-            mutex|rwsem) target=kernel/locking/${name}.o ;;
+            mutex|rwsem|spinlock) target=kernel/locking/${name}.o ;;
             lockref) target=lib/lockref.o ;;
             *) die "不支持的 LSE 布局对象: ${name}" ;;
         esac
@@ -2030,7 +2030,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
-    kernel/locking/mutex.o kernel/locking/rwsem.o lib/lockref.o \
+    kernel/locking/mutex.o kernel/locking/rwsem.o lib/lockref.o kernel/locking/spinlock.o \
     kernel/sched/core.o kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o mm/page_alloc.o mm/slub.o \
     fs/f2fs/node.o fs/f2fs/namei.o fs/dcache.o arch/arm64/kernel/syscall.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight

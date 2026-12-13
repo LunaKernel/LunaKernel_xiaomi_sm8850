@@ -75,7 +75,9 @@ IR_OPTIONS = ('salvage-stale-profile', *FS_LOADERS)
 LSE_LAYOUT = {'mutex': {'mutex_lock': 'casa', 'mutex_unlock': 'casl'},
               'rwsem': {'down_read_trylock': 'casa', 'down_write': 'casa', 'up_read': 'ldaddl', 'up_write': 'ldaddl'},
               'lockref': {'lockref_get': 'cas', 'lockref_get_not_dead': 'cas', 'lockref_get_not_zero': 'cas',
-                          'lockref_put_return': 'cas'}}
+                          'lockref_put_return': 'cas'},
+              'spinlock': {'_raw_spin_trylock': 'casa', '_raw_spin_lock': 'casa', '_raw_spin_lock_irqsave': 'casa',
+                           '_raw_read_lock_irqsave': 'ldadda', '_raw_read_unlock_irqrestore': 'ldaddal'}}
 LSE_DIRS = {name: 'lib' if name == 'lockref' else 'kernel/locking' for name in LSE_LAYOUT}
 LSE_CMDS = {name: f'{directory}/.{name}.o.cmd' for name, directory in LSE_DIRS.items()}
 NOINLINE = {'rcu_read_unlock_special': (RCU_CMD, '__rcu_read_unlock'),
@@ -171,13 +173,20 @@ def audit_lse_layout(root, toolchain, name):
     if sorted(parts[1::2]) != sorted(targets):
         raise SystemExit(f'{obj}: unexpected LSE layout symbols')
     for symbol, body in zip(parts[1::2], parts[2::2]):
-        ops = re.findall(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+([\w.]+)', body, re.M)
+        insns = re.findall(r'^\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+([\w.]+)(?:[ \t]+0x([0-9a-f]+))?', body, re.M)
+        ops = [op for _, op, _ in insns]
         atom = targets[symbol]
-        load = 'ldaxr' if atom == 'casa' else 'ldxr'
-        store = 'stxr' if atom in ('cas', 'casa') else 'stlxr'
+        load = 'ldaxr' if atom in ('casa', 'ldadda') else 'ldxr'
+        store = 'stxr' if atom in ('cas', 'casa', 'ldadda') else 'stlxr'
         ret = 'ret' if symbol == 'lockref_put_return' else 'retaa'
         end = ops.index(ret) if ret in ops else 0
-        fast, fallback = ops[:end], ops[end:]
+        fast = ops[:end]
+        # 只认这条 b 的实际目标到下一次无条件跳转，不能借用其他慢路的原子指令。
+        target = insns[fast.index('b')][2] if 'b' in fast else ''
+        start = next((i for i, (pc, _, _) in enumerate(insns) if i > end and pc == target), len(ops))
+        fallback = ops[start:]
+        if 'b' in fallback:
+            fallback = fallback[:fallback.index('b')]
         if (fast.count('b') != 1 or fast.count(atom) != 1 or fast.index('b') > fast.index(atom)
                 or load not in fallback or store not in fallback or fallback.index(load) > fallback.index(store)):
             raise SystemExit(f'{obj}: expected LSE fall-through and LL/SC fallback in {symbol}')
