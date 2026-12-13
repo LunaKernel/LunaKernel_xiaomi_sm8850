@@ -69,7 +69,7 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE`、`RUST_BINDER_THREAD_COLD`、`SM8850_DPUT_COMPACT`、`SM8850_MIGRATE_COMPACT` 和 `SM8850_LSE_LAYOUT` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
 
-**C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认只相差目标参数（例如 MLGO 仅多一次 `-mllvm -regalloc-enable-advisor=release`；已有固定属性或 advisor 均标 `mixed`，不作空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
+**C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认只相差目标参数（例如 MLGO 仅多一次 `-mllvm -regalloc-enable-advisor=release`；已有属性、advisor、布局或样本重载调整均标 `mixed`，不作空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
 
 ```bash
 python3 tools/mi17_mlgo.py "$AUDIT_ZIP"

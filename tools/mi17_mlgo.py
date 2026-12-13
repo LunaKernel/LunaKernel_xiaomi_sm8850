@@ -26,7 +26,9 @@ GROUPS = (
     ('C4-futex', 'kernel/futex', 'waitwake core requeue pi syscalls'),
     ('C4-rcu', 'kernel/rcu', 'tree update'),
     ('C4-clock', 'kernel/time', 'sched_clock timekeeping hrtimer'),
-    ('C4-lock', 'kernel/locking', 'mutex rwsem qspinlock'),
+    ('C4-lock', 'kernel/locking', 'mutex rwsem qspinlock spinlock'),
+    ('C4-lock', 'lib', 'lockref'),
+    ('C4-entry', 'arch/arm64/kernel', 'syscall'),
     ('C4-stats', 'kernel/sched', 'build_utility'),
     ('C4-stats', 'kernel/cgroup', 'rstat'),
     ('C4-stats', 'lib', 'percpu_counter'),
@@ -92,9 +94,13 @@ def classify(row, group, unit):
     mlgo = [a for a in llvm if a.lstrip('-').partition('=')[0] in advisors]
     attrs = [a for a in llvm if a.lstrip('-').partition('=')[0] in
              ('force-attribute', 'force-remove-attribute', 'forceattrs-csv-path')]
+    # Kbuild 默认启用 split；抵消拆分或改变样本消费的对象不能再充当空白对照。
+    layout = [a for a in llvm if a.lstrip('-').partition('=')[0] in
+              ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')]
+    layout += [a for a in driver if a in ('-fno-split-machine-functions', '-mno-global-merge', '-mglobal-merge')]
     align = [a for a in driver if a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4']
     align += [a for a in llvm if 'align' in a.partition('=')[0]]
-    names = [a.lstrip('-').partition('=')[0] for a in mlgo + align]
+    names = [a.lstrip('-').partition('=')[0] for a in mlgo + align + layout]
     if len(names) != len(set(names)):
         raise ValueError('duplicate experiment option')
     reasons = []
@@ -115,9 +121,10 @@ def classify(row, group, unit):
     special = ('-flto', '-mcpu=', '-funroll-', '-fno-unroll-', '-fno-profile-sample-use',
                '-fno-inline', '-mstrict-align', '-mno-unaligned-access', '-emit-llvm', '-Xclang')
     reasons.extend(a for a in driver if a.startswith(special))
-    if mlgo or align or attrs:
+    if mlgo or align or attrs or layout:
         state = 'mixed'
         reasons.extend(attrs)
+        reasons.extend(layout)
         reasons.append('existing experiment; not a control')
     elif reasons:
         state = 'special'

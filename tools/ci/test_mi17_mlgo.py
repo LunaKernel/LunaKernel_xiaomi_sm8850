@@ -118,6 +118,21 @@ class MLGOTests(unittest.TestCase):
         self.assertEqual((item['state'], item['mlgo']), ('mixed', ''))
         self.assertIn(opt, item['reason'])
 
+    def test_overridden_machine_weights_are_not_controls(self):
+        for unit, extra in [('arch/arm64/kernel/syscall', '-mllvm -salvage-stale-profile=true'),
+                            ('kernel/locking/mutex', '-mllvm -disable-ra-fsprofile-loader=true'),
+                            ('kernel/locking/rwsem', '-mllvm=--disable-layout-fsprofile-loader=true'),
+                            ('kernel/locking/spinlock', '-mllvm -disable-layout-fsprofile-loader=true'),
+                            ('lib/lockref', '-fno-split-machine-functions'), ('fs/dcache', '-mno-global-merge')]:
+            row = entry(unit, '-fsplit-machine-functions ' + extra)
+            item = screen(row)[row['object']]
+            self.assertEqual((item['state'], item['mlgo'], item['extra_alignment']), ('mixed', '', ''))
+            self.assertIn(extra.split()[-1].removeprefix('-mllvm='), item['reason'])
+        regular = entry('kernel/locking/spinlock', "-fsplit-machine-functions '-DNOTE=-fno-split-machine-functions'")
+        self.assertEqual(screen(regular)[regular['object']]['state'], 'review')
+        with self.assertRaisesRegex(ValueError, 'duplicate experiment'):
+            screen(entry(extra='-mllvm -disable-ra-fsprofile-loader=true -mllvm=--disable-ra-fsprofile-loader=false'))
+
     def test_effective_opt_and_exceptions(self):
         for unit, extra, opt in [('lib/lz4/lz4_compress', '-O3', '-O3'), ('crypto/jitterentropy', '-O0', '-O0'),
                                  ('lib/lzo/lzo1x_decompress_safe', '', '-O2'),
