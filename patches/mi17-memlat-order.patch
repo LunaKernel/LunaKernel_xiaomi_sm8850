@@ -3,25 +3,62 @@ Subject: [PATCH] module: 小米 17 首次加载调度模块时优先等待 DDR M
 Luna 设备适配，不是上游回移。OS4.0.8.0.XPCCNXM 的 vendor loader 为两者
 分别派发 modprobe。二者申请同一独占 DDR Fast Path，只有调度模块能在
 申请失败后继续正常初始化。保留原厂模块、依赖、返回值及超时回退路径。
+将 OF 依赖留在独立编译单元，避免 main.o 的模块引用接口展开额外 DWARF 类型。
 
+diff --git a/kernel/module/Makefile b/kernel/module/Makefile
+--- a/kernel/module/Makefile
++++ b/kernel/module/Makefile
+@@ -8,6 +8,7 @@
+ KCOV_INSTRUMENT_main.o := n
+ 
+ obj-y += main.o
++obj-y += mi17_memlat.o
+ obj-y += strict_rwx.o
+ obj-y += kmod.o
+ obj-$(CONFIG_MODULE_DEBUG_AUTOLOAD_DUPS) += dups.o
+diff --git a/kernel/module/internal.h b/kernel/module/internal.h
+--- a/kernel/module/internal.h
++++ b/kernel/module/internal.h
+@@ -109,6 +109,7 @@ struct find_symbol_arg {
+ 	enum mod_license license;
+ };
+ 
++void mi17_wait_for_memlat(const struct module *mod);
+ int mod_verify_sig(const void *mod, struct load_info *info);
+ int try_to_force_load(struct module *mod, const char *reason);
+ bool find_symbol(struct find_symbol_arg *fsa);
 diff --git a/kernel/module/main.c b/kernel/module/main.c
 --- a/kernel/module/main.c
 +++ b/kernel/module/main.c
-@@ -35,6 +35,9 @@
- #include <linux/notifier.h>
- #include <linux/sched.h>
- #include <linux/device.h>
+@@ -3439,6 +3439,9 @@ static int load_module(struct load_info *info, const char __user *uargs,
+ 	if (err)
+ 		goto bug_cleanup;
+ 
++	/* Outside both module_mutex and the MODULE_STATE_COMING notifier. */
++	mi17_wait_for_memlat(mod);
++
+ 	mod->async_probe_requested = async_probe;
+ 
+ 	/* Module is ready to execute: parsing args may do that. */
+diff --git a/kernel/module/mi17_memlat.c b/kernel/module/mi17_memlat.c
+new file mode 100644
+--- /dev/null
++++ b/kernel/module/mi17_memlat.c
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <linux/atomic.h>
 +#include <linux/completion.h>
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/notifier.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
- #include <linux/string.h>
- #include <linux/mutex.h>
- #include <linux/rculist.h>
-@@ -3261,6 +3264,63 @@ static int prepare_coming_module(struct module *mod)
- 	return err;
- }
- 
-+/* Xiaomi 17: only the first stock sched_entity_freq init competes with
++#include <linux/string.h>
++
++#include "internal.h"
++
++/* Xiaomi 17: the first stock sched_entity_freq init competes with
 + * MEMLAT for the exclusive DDR fast path. A live module does not imply
 + * a successful probe. Latch the bind even if it precedes the waiter.
 + */
@@ -57,7 +94,7 @@ diff --git a/kernel/module/main.c b/kernel/module/main.c
 +}
 +device_initcall(mi17_memlat_init);
 +
-+static void mi17_wait_for_memlat(struct module *mod)
++void mi17_wait_for_memlat(const struct module *mod)
 +{
 +	static const u8 sched_id[] = {
 +		0xaa, 0x3e, 0x6a, 0xc2, 0x34, 0x7f, 0xa7, 0xb8, 0x79, 0x6d,
@@ -77,17 +114,3 @@ diff --git a/kernel/module/main.c b/kernel/module/main.c
 +	else
 +		pr_warn("mi17: DDR MEMLAT timeout, continuing sched_entity_freq init\n");
 +}
-+
- static int unknown_module_param_cb(char *param, char *val, const char *modname,
- 				   void *arg)
- {
-@@ -3439,6 +3499,9 @@ static int load_module(struct load_info *info, const char __user *uargs,
- 	if (err)
- 		goto bug_cleanup;
- 
-+	/* Outside both module_mutex and the MODULE_STATE_COMING notifier. */
-+	mi17_wait_for_memlat(mod);
-+
- 	mod->async_probe_requested = async_probe;
- 
- 	/* Module is ready to execute: parsing args may do that. */

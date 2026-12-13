@@ -611,7 +611,7 @@ verify_susfs_source_state() {
     {
         printf '%s\n' drivers/Kconfig drivers/Makefile drivers/kernelsu
         patch_paths_excluding "${TEGRA_MC_KMI_PATCH_FILE}"
-        printf '%s\n' kernel/module/main.c
+        patch_paths_excluding "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}"
         patch_paths_excluding "${common_patch}" \
             fs/notify/fdinfo.c
         printf '%s\n' fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
