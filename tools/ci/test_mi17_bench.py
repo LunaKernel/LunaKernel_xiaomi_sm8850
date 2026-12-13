@@ -344,8 +344,8 @@ class ControlledTests(unittest.TestCase):
         self.assertIn('matched base=100.00', text)
         self.assertIn('new=100.00 ns/op ops=150 slow=0/15', text)
 
-    def window_csv(self, serial=0, timed_scale=1):
-        lines = [','.join(bench.window.COLUMNS)]
+    def window_csv(self, serial=0, timed_scale=1, ms=100):
+        lines = [','.join(bench.window.COLUMNS if ms == 100 else bench.window.V2_COLUMNS)]
         for cpu, test, r in bench.window.order():
             khz = 2496000 if cpu == 4 else 2880000
             method = test.split('_')[0]
@@ -355,10 +355,31 @@ class ControlledTests(unittest.TestCase):
             if method == 'timed':
                 # 预热、核间工作量不等，首轮少完成一半事务；保留 100 us 越界。
                 n = 8 if not r else (4000 if r == 1 else 8000) * (2 if cpu == 7 else 1) * timed_scale
-                wall, prev = 100100000, (99990000 if r else 0)
+                wall, prev = ms*1_000_000 + 100000, (ms*1_000_000 - 10000 if r else 0)
             tail = '15000,16000' if method == 'trace' else '0,0'
             lines.append(f'{r},{cpu},{test},{n},{wall},{wall//2+serial},{khz},{khz},0,0,0,1,-10,{tail},1,{prev}')
+            if ms != 100:
+                lines[-1] += f',{ms}'
         return '\n'.join(lines)
+
+    def test_window_300ms_endpoints_and_protocol_separation(self):
+        raw = self.window_csv(ms=300)
+        cell = bench.summary(raw, 'window')['4:timed']
+        self.assertEqual(cell['max_overrun_ns'], 100000)
+        self.assertAlmostEqual(cell['ops_s'], 76000/3.001)
+        for bad in (raw.replace(',300100000,', ',299999999,', 1),
+                    raw.replace(',299990000,', ',300000000,', 1),
+                    raw.replace(',300\n', ',100\n', 1), self.window_csv(ms=200)):
+            with self.assertRaises(ValueError):
+                bench.parse(bad, 'window')
+        base, new, _ = self.window_groups()
+        for i, x in enumerate(new):
+            x['csv'] = self.window_csv(i, ms=300)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            bench.compare(new)
+            self.assertIn('timed=300ms', out.getvalue())
+            with self.assertRaisesRegex(ValueError, 'mixed window durations'):
+                bench.compare(base, new)
 
     def test_window_uses_actual_elapsed_total_ops_and_equal_cells(self):
         raw = self.window_csv()

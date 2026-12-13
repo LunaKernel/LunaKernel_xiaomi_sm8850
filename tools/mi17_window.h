@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // 独立定频协议：同一进程中区分逐笔计时开销与延长窗口的影响。
 enum method { TRACE128, COUNT128, TIMED, GETTID_CONTROL };
+enum { WINDOW_MS = 300 };
 
 static void window_batch(int cpu, int round, int full, enum method method)
 {
@@ -34,7 +35,7 @@ static void window_batch(int cpu, int round, int full, enum method method)
             run(test, 8);
             n += 8;
             wall = now(CLOCK_MONOTONIC_RAW) - t;
-        } while (method == TIMED ? wall < 100000000 : n < 128);
+        } while (method == TIMED ? wall < WINDOW_MS * 1000000ULL : n < 128);
     }
     c = now(CLOCK_THREAD_CPUTIME_ID) - c;
     CHECK(!getrusage(RUSAGE_THREAD, &end) && sched_getcpu() == cpu);
@@ -45,16 +46,16 @@ static void window_batch(int cpu, int round, int full, enum method method)
         p95 = latency[(n * 95 - 1) / 100];
         p99 = latency[(n * 99 - 1) / 100];
     }
-    printf("%d,%d,%s%s,%u,%llu,%llu,%d,%d,%ld,%ld,%ld,%ld,%d,%llu,%llu,1,%llu\n",
+    printf("%d,%d,%s%s,%u,%llu,%llu,%d,%d,%ld,%ld,%ld,%ld,%d,%llu,%llu,1,%llu,%d\n",
            round, cpu, names[method], full ? "_4k" : "", n, (unsigned long long)wall,
            (unsigned long long)c, khz, after, end.ru_minflt-start.ru_minflt,
            end.ru_nivcsw-start.ru_nivcsw, end.ru_majflt-start.ru_majflt, end.ru_nvcsw-start.ru_nvcsw,
-           nice, (unsigned long long)p95, (unsigned long long)p99, (unsigned long long)prev);
+           nice, (unsigned long long)p95, (unsigned long long)p99, (unsigned long long)prev, WINDOW_MS);
 }
 
 int ping_windows(void)
 {
-    puts("round,cpu,test,n,wall_ns,thread_ns,khz_before,khz_after,minflt,involuntary,majflt,voluntary,nice,p95_ns,p99_ns,supported,prev_ns");
+    puts("round,cpu,test,n,wall_ns,thread_ns,khz_before,khz_after,minflt,involuntary,majflt,voluntary,nice,p95_ns,p99_ns,supported,prev_ns,window_ms");
     // 0 轮预热。其后每两轮反转核、载荷和方法的顺序，各对轮换起点。
     for (int r = 0; r <= 10; r++) {
         int pair = r ? (r - 1) / 2 : 0, reverse = r && !(r & 1);

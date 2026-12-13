@@ -148,7 +148,9 @@ def parse(raw, mode='legacy'):
     samples = {}
     order = {'window': window.order, 'paths': path_order}.get(mode, diag_order)()
     reader = csv.DictReader(io.StringIO(raw))
-    for name, columns in (('peer', PEER_COLUMNS), ('window', window.COLUMNS), ('paths', PATH_COLUMNS)):
+    if (mode == 'window') != (reader.fieldnames in (window.COLUMNS, window.V2_COLUMNS)):
+        raise ValueError('window columns do not match mode')
+    for name, columns in (('peer', PEER_COLUMNS), ('paths', PATH_COLUMNS)):
         if (mode == name) != (reader.fieldnames == columns):
             raise ValueError(f'{name} columns do not match mode')
     for row in reader:
@@ -316,7 +318,7 @@ def validate_control(meta):
 
 def binary(mode):
     # 各模式使用互斥临时产物；peer 不改原 v2/diag 二进制。
-    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v1'),
+    return {'diag': DIAG_BINARY, 'peer': PEER_BINARY, 'window': BINARY.with_name('luna-mi17-window-v2'),
             'paths': BINARY.with_name('luna-mi17-paths-v1')}.get(mode, BINARY)
 
 
@@ -407,6 +409,8 @@ def record(args, first=None):
                 raise ValueError('kernel changed during recording')
             if args.mode in CLAMPED:
                 validate_control(data['control'])
+            if args.mode == 'window' and not data['csv'].startswith(','.join(window.V2_COLUMNS) + '\n'):
+                raise ValueError('recording requires the 300 ms window probe')
             data['summary'] = summary(data['csv'], args.mode)
             data['complete'] = True
         finally:
@@ -823,9 +827,12 @@ def load_runs(paths, mode):
         files = sorted(n for n in names if n.startswith(f'evidence/device/mi17-{mode}-') and n.endswith('.json'))
         if not 3 <= len(files) <= 9:
             raise ValueError(f'expected 3-9 archived runs for {mode}')
-        program = hashlib.sha256(read(binary(mode).relative_to(ROOT).as_posix())).hexdigest()
-        control = hashlib.sha256(read(CONTROL.relative_to(ROOT).as_posix())).hexdigest()
         runs = [json.loads(read(name)) for name in files]
+        probe = binary(mode)
+        if mode == 'window' and runs[0]['csv'].startswith(','.join(window.COLUMNS) + '\n'):
+            probe = probe.with_name('luna-mi17-window-v1')
+        program = hashlib.sha256(read(probe.relative_to(ROOT).as_posix())).hexdigest()
+        control = hashlib.sha256(read(CONTROL.relative_to(ROOT).as_posix())).hexdigest()
         if any((x['mode'], x['binary_sha256'], x['controller_sha256']) != (mode, program, control) for x in runs):
             raise ValueError('archived mode, binary or controller mismatch')
         return runs

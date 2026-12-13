@@ -8,6 +8,8 @@ METHODS = ('trace', 'count', 'timed')
 CELLS = ((4, ''), (4, '_4k'), (7, ''), (7, '_4k'))
 COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt involuntary majflt voluntary '
            'nice p95_ns p99_ns supported prev_ns').split()
+V2_COLUMNS = COLUMNS + ['window_ms']
+WINDOW_MS = 300
 IDENTITY = '''
 echo slot=$(getprop ro.boot.slot_suffix)
 echo notes_sha256=$(sha256sum /sys/kernel/notes | cut -d' ' -f1)
@@ -96,8 +98,11 @@ def validate(key, row, expected):
     p95, p99 = row['p95_ns'], row['p99_ns']
     if key != expected or row['supported'] != 1:
         raise ValueError(f'window order mismatch: {key}')
+    if 'window_ms' in row and row['window_ms'] != WINDOW_MS:
+        raise ValueError('unexpected window duration')
     if method == 'timed':
-        valid = n % 8 == 0 and prev < 100_000_000 <= wall and (n == 8) == (prev == 0)
+        target = row.get('window_ms', 100) * 1_000_000
+        valid = n % 8 == 0 and prev < target <= wall and (n == 8) == (prev == 0)
     elif method == 'count':
         valid = n == 128 and 0 < prev < wall
     else:
@@ -106,8 +111,17 @@ def validate(key, row, expected):
         raise ValueError(f'window endpoint, count or tail mismatch: {key}')
 
 
+def duration_ms(runs):
+    # v1 未记录时长，固定为 100 ms。禁止从实际耗时猜测协议。
+    durations = {run[4, 'timed', 0].get('window_ms', 100) for run in runs}
+    if len(durations) != 1:
+        raise ValueError('mixed window durations')
+    return durations.pop()
+
+
 def summarize(runs):
     # 先在同一格内按总工作量计算，再等权合成。不能按新模式各格实际完成数加权。
+    target = duration_ms(runs) * 1_000_000
     result = {}
     for cpu, suffix in CELLS:
         for method in METHODS + (() if suffix else ('gettid',)):
@@ -122,7 +136,7 @@ def summarize(runs):
                 for k in ('p95_ns', 'p99_ns'):
                     cell[k] = median(b[k] for b in batches)
             if method == 'timed':
-                cell['max_overrun_ns'] = max(b['wall_ns'] for b in batches) - 100_000_000
+                cell['max_overrun_ns'] = max(b['wall_ns'] for b in batches) - target
     for method in METHODS:
         cells = [result[f'{cpu}:{method}{suffix}'] for cpu, suffix in CELLS]
         equal = result['equal:'+method] = {k: mean(c[k] for c in cells) for k in ('thread_ns', 'wall_ns')}
@@ -146,9 +160,10 @@ def batch_mad(group, method, metric, mad):
 
 
 def report(groups, mad, *, contrast=False):
+    ms = duration_ms(run for group in groups for run in group)
     totals = [summarize(group) for group in groups]
     processes = [[summarize([run]) for run in group] for group in groups]
-    print('window: 10 rounds/cell, trace=128 incl. timers, count=128, timed=100ms; '
+    print(f'window: 10 rounds/cell, trace=128 incl. timers, count=128, timed={ms}ms; '
           'equal ops/s = reciprocal equal-cell wall; tail = median batch quantile (trace only)')
     if contrast:
         print('different kernels, descriptive only: boot1=base, boot2=new; temperature checked within each '
