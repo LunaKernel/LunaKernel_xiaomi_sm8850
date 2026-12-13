@@ -62,22 +62,39 @@ FAIR_CMD = 'kernel/sched/.fair.o.cmd'
 F2FS_NAMEI_CMD = 'fs/f2fs/.namei.o.cmd'
 MLGO_UNITS = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache',
               FAIR_CMD: 'kernel/sched/fair', F2FS_NAMEI_CMD: 'fs/f2fs/namei'}
-MLGO_OUTPUTS = {unit + '.o' for unit in MLGO_UNITS.values()}
 MLGO_ADVISOR = '-regalloc-enable-advisor=release'
+SYSCALL_CMD = 'arch/arm64/kernel/.syscall.o.cmd'
+IR_OPTIONS = ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
+OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall'}
+OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
 
 
-def check_mlgo(enabled, relative, wrappers, tool, args, llvm, profile):
-    unit = MLGO_UNITS.get(relative)
+def check_object_flags(mlgo, syscall, relative, wrappers, tool, args, llvm, profile, common_llvm):
+    unit = OBJECT_UNITS.get(relative)
     advisors = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                 ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
-    if advisors != ([MLGO_ADVISOR] if enabled and unit else []):
+    if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
         return 'missing, duplicate or misplaced MLGO advisor'
+    if relative == SYSCALL_CMD:
+        # Kbuild 先加 split，只有这个对象可以在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
+        split = ['-fsplit-machine-functions']
+        expected = [*common_llvm, '-enable-fs-discriminator=true', '-improved-fs-discriminator=true']
+        if syscall:
+            split.append('-fno-split-machine-functions')
+            expected.extend('-' + opt + '=true' for opt in IR_OPTIONS)
+        actual = [a for a in args if a in ('-fsplit-machine-functions', '-fno-split-machine-functions')]
+        if (llvm != expected or actual != split
+                or '-fdebug-info-for-profiling' not in args or '-fno-debug-info-for-profiling' in args):
+            return 'invalid syscall IR profile flags'
+    elif ('-fno-split-machine-functions' in args
+          or any(flag.lstrip('-').partition('=')[0] in IR_OPTIONS for flag in llvm)):
+        return 'misplaced syscall IR profile flags'
     if (any('align' in flag.partition('=')[0] for flag in llvm)
             or any(a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4' for a in args)):
         return 'unexpected alignment flags'
     if not unit:
-        if any(a == '-o' and b in MLGO_OUTPUTS for a, b in zip(args, args[1:])):
-            return 'misplaced MLGO output'
+        if any(a == '-o' and b in OBJECT_OUTPUTS for a, b in zip(args, args[1:])):
+            return 'misplaced object output'
         return
     # 由固定 common 的 Profile 反推源文件，不能仅接受相同路径后缀。
     common = profile.removesuffix('/gki/aarch64/afdo/kernel.afdo')
@@ -91,8 +108,9 @@ def check_mlgo(enabled, relative, wrappers, tool, args, llvm, profile):
             or [a for a in args if a.startswith('-O')] != ['-O2']
             or [a for a in args if a.startswith('-fprofile-sample-use=')] != ['-fprofile-sample-use=' + profile]
             or '-mgeneral-regs-only' not in args or '-mno-general-regs-only' in args
-            or any(a.startswith(('@', '-Xclang', '-flto', '-emit-llvm', '-DMODULE')) for a in args)):
-        return 'invalid MLGO C producer'
+            or any(a.startswith(('@', '-Xclang', '-flto', '-emit-llvm', '-DMODULE', '-fno-profile-sample-use'))
+                   for a in args)):
+        return 'invalid C producer'
 
 
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
@@ -187,10 +205,15 @@ def main():
     (root, profile, c_arch, tune, rust_features, report,
      toolchain, layout_flags, core_threads, autofdo_flags) = sys.argv[1:11]
     scope = sys.argv[11:]
+    syscall = scope[-1:] == ['--syscall-ir-profile']
+    if syscall:
+        scope.pop()
     f2fs_namei = scope[-1:] == ['--f2fs-namei-mlgo']
     if f2fs_namei:
         scope.pop()
     fair = scope[-1:] == ['--fair-mlgo']
+    if syscall and not fair:
+        raise SystemExit('syscall IR profile requires fair MLGO')
     if f2fs_namei and not fair:
         raise SystemExit('F2FS namei MLGO requires fair MLGO')
     if fair:
@@ -211,6 +234,7 @@ def main():
     audit_dir = pathlib.Path(report).parent
     expected_layout = shlex.split(layout_flags)
     expected_autofdo = shlex.split(autofdo_flags)
+    common_llvm = expected_layout + expected_autofdo
     rows, issues = [], []
     counts = collections.Counter()
     required = {
@@ -221,7 +245,7 @@ def main():
         ('rust/.kernel.o.cmd', 'rustc'),
         ('rust/.kernel.o.cmd', 'clang-bitcode'),
     }
-    required.update((path, 'clang-c') for path in MLGO_UNITS)
+    required.update((path, 'clang-c') for path in OBJECT_UNITS)
     # Fixed Kbuild paths deliberately compiled without AutoFDO. Bitcode has
     # already received the profile in its Rust/C producer, before llvm-link.
     no_profile_dirs = ('arch/arm64/kernel/pi/', 'arch/arm64/kernel/vdso/',
@@ -244,8 +268,8 @@ def main():
             if not line.startswith(('savedcmd_', 'cmd_')) or ' := ' not in line:
                 continue
             key, command = line.split(' := ', 1)
-            if relative in MLGO_UNITS and key.split('_', 1)[1] != MLGO_UNITS[relative] + '.o':
-                issues.append(relative + ': mismatched MLGO saved target')
+            if relative in OBJECT_UNITS and key.split('_', 1)[1] != OBJECT_UNITS[relative] + '.o':
+                issues.append(relative + ': mismatched saved target')
             for tokens in stages(command):
                 compiler = next((i for i, token in enumerate(tokens)
                                  if pathlib.Path(token).name in ('clang', 'rustc')), None)
@@ -257,11 +281,12 @@ def main():
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
                 enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei}.get(relative, mlgo)
-                issue = check_mlgo(enabled, relative, tokens[:compiler], tool, args, llvm, profile)
+                issue = check_object_flags(enabled, syscall, relative, tokens[:compiler], tool, args, llvm,
+                                           profile, common_llvm)
                 if issue:
                     issues.append(relative + ': ' + issue)
-                if relative in MLGO_UNITS and (relative, 'clang-c') not in required:
-                    issues.append(relative + ': duplicate MLGO compiler stage')
+                if relative in OBJECT_UNITS and (relative, 'clang-c') not in required:
+                    issues.append(relative + ': duplicate C compiler stage')
                 if tool == 'clang' and '-c' not in args and '-emit-llvm' not in args:
                     continue
                 kind = 'rustc' if tool == 'rustc' else ('clang-asm' if source.endswith('.S')

@@ -17,6 +17,10 @@ class CompilerAuditTests(unittest.TestCase):
     baseline_units = {'mm/.slub.o.cmd': 'mm/slub', 'fs/.dcache.o.cmd': 'fs/dcache'}
     mlgo_units = {**baseline_units, 'kernel/sched/.fair.o.cmd': 'kernel/sched/fair',
                   'fs/f2fs/.namei.o.cmd': 'fs/f2fs/namei'}
+    syscall = 'arch/arm64/kernel/syscall'
+    syscall_cmd = 'arch/arm64/kernel/.syscall.o.cmd'
+    syscall_flags = ('-fno-split-machine-functions -mllvm -salvage-stale-profile=true '
+                     '-mllvm -disable-ra-fsprofile-loader=true -mllvm -disable-layout-fsprofile-loader=true')
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -41,17 +45,22 @@ class CompilerAuditTests(unittest.TestCase):
         self.save('rust/.core.o.cmd', rust + ' -Zthreads=8 src.rs')
         for record, unit in self.mlgo_units.items():
             self.save(record, self.producer(unit))
+        self.save(self.syscall_cmd, self.producer(self.syscall))
         self.argv = ['audit', str(self.root), self.profile, 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
 
     def producer(self, unit, extra=''):
+        if unit == self.syscall:
+            extra = ('-fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true '
+                     '-mllvm -improved-fs-discriminator=true -fsplit-machine-functions ' + extra)
         return (self.clang.replace(' -c ', ' ') + ' -O2 -fprofile-sample-use=prof ' + extra
                 + f' -c -o {unit}.o /common/{unit}.c')
 
     def save(self, name, cmd):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        target = self.mlgo_units[name] + '.o' if name in self.mlgo_units else 'obj'
+        units = {**self.mlgo_units, self.syscall_cmd: self.syscall}
+        target = units[name] + '.o' if name in units else 'obj'
         path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
 
     def run_audit(self, *flags):
@@ -153,36 +162,43 @@ class CompilerAuditTests(unittest.TestCase):
                 self.save('mm/.filemap.o.cmd', self.clang + ' -fprofile-sample-use=prof ' + extra + ' src.c')
                 self.run_audit('--binder-remap')
 
-    def test_mlgo_make_scope_and_rollback(self):
+    def test_object_make_scope_and_rollback(self):
         source = (binder.MAP.parent / 'build.sh').read_text()
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
         MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
-        configure_mlgo
-        echo "audit:${MLGO_AUDIT_ARGS[*]}"
+        SM8850_SYSCALL_IR_PROFILE=$5
+        configure_object_flags
+        echo "audit:${OBJECT_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
         '''
         (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o kernel/sched/fair.o '
                                             'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
+                                            'arch/arm64/kernel/syscall.o fs/syscall.o '
                                             'kernel/sched/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, namei, binder_switch='1'):
-            return subprocess.run(['bash', '-c', script, 'probe', base, fair, namei, binder_switch], cwd=self.root,
-                                  capture_output=True, text=True, timeout=10)
+        def probe(base, fair, namei, binder_switch='1', syscall='0'):
+            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall]
+            return subprocess.run(args, cwd=self.root, capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
         for base, fair, namei, arg in [('0', '0', '0', ''), ('1', '0', '0', '--slub-dcache-mlgo'),
                                        ('1', '1', '0', '--slub-dcache-mlgo --fair-mlgo'),
                                        ('1', '1', '1', '--slub-dcache-mlgo --fair-mlgo --f2fs-namei-mlgo')]:
-            result = probe(base, fair, namei)
-            self.assertEqual(result.returncode, 0, result.stderr)
             opt = flags if base == '1' else ''
-            self.assertEqual(result.stdout.splitlines(), ['audit:' + arg, 'mm/slub.o:' + opt,
-                             'fs/dcache.o:' + opt, 'kernel/sched/fair.o:' + (flags if fair == '1' else ''),
-                             'fs/f2fs/namei.o:' + (flags if namei == '1' else ''),
-                             'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
-                             'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
+            for syscall in (('0', '1') if fair == '1' else ('0',)):
+                result = probe(base, fair, namei, syscall=syscall)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    'audit:' + arg + (' --syscall-ir-profile' if syscall == '1' else ''),
+                    'mm/slub.o:' + opt, 'fs/dcache.o:' + opt,
+                    'kernel/sched/fair.o:' + (flags if fair == '1' else ''),
+                    'fs/f2fs/namei.o:' + (flags if namei == '1' else ''),
+                    'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
+                    'arch/arm64/kernel/syscall.o:' + (self.syscall_flags if syscall == '1' else ''),
+                    'fs/syscall.o:', 'kernel/sched/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
         for switches in [('1', '0', '0', '0'), ('1', '1', '0', '0'), ('1', '1', '1', '0'),
+                         ('0', '0', '0', '1', '1'), ('1', '0', '0', '1', '1'), ('1', '1', '0', '1', '2'),
                          ('2', '0', '0'), ('0', '1', '0'), ('1', '2', '0'), ('1', '0', '1'), ('1', '1', '2')]:
             self.assertNotEqual(probe(*switches).returncode, 0)
 
@@ -214,7 +230,7 @@ class CompilerAuditTests(unittest.TestCase):
             self.run_audit('--preflight', flags[0])
         for record, unit in self.mlgo_units.items():
             cmd = self.producer(unit, opt)
-            for bad, error in [('', 'missing required'), (cmd + '; ' + cmd, 'duplicate MLGO'),
+            for bad, error in [('', 'missing required'), (cmd + '; ' + cmd, 'duplicate C compiler'),
                                (cmd.replace(opt, ''), 'MLGO advisor'), (cmd.replace(opt, opt + ' ' + opt), 'MLGO advisor'),
                                (cmd.replace('release', 'default'), 'MLGO advisor'),
                                (cmd.replace('-O2', '-O3'), 'C producer'), ('echo ' + cmd, 'C producer'),
@@ -231,6 +247,43 @@ class CompilerAuditTests(unittest.TestCase):
                     'clang -mllvm -enable-ml-inliner=release runner.c -o runner']:
             self.save('other/.leak.o.cmd', bad)
             with self.assertRaisesRegex(SystemExit, 'misplaced MLGO'):
+                self.run_audit(*flags)
+
+    def test_syscall_profile_is_complete_and_scoped_to_one_c_producer(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--syscall-ir-profile')
+        with self.assertRaisesRegex(SystemExit, 'requires fair'):
+            self.run_audit('--preflight', *flags[:2], flags[-1])
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
+        cmd = self.producer(self.syscall, self.syscall_flags)
+        self.run_audit('--preflight', *flags[:-1])
+        self.save(self.syscall_cmd, cmd)
+        self.run_audit('--preflight', *flags)
+        with self.assertRaisesRegex(SystemExit, 'syscall IR profile'):
+            self.run_audit('--preflight', *flags[:-1])
+        for bad, error in [('', 'missing required'), (cmd + '; ' + cmd, 'duplicate C compiler'),
+                           (cmd.replace('syscall.c', 'other.c'), 'C producer'),
+                           (cmd.replace('syscall.o', 'other.o'), 'C producer'),
+                           (cmd.replace('-O2', '-O3'), 'C producer'),
+                           (cmd.replace('-O2', '-O2 -fno-profile-sample-use'), 'C producer'),
+                           (cmd.replace('-fno-split-machine-functions', ''), 'syscall IR profile'),
+                           (cmd.replace('-c -o', '-fsplit-machine-functions -c -o'), 'syscall IR profile'),
+                           (cmd.replace('-mllvm -salvage-stale-profile=true', ''), 'syscall IR profile'),
+                           (cmd.replace('ra-fsprofile-loader=true', 'ra-fsprofile-loader=false'), 'syscall IR profile'),
+                           (cmd.replace('-mllvm -disable-layout-fsprofile-loader=true', ''), 'syscall IR profile'),
+                           (cmd.replace('-O2', '-O2 -mllvm=--salvage-stale-profile=true'), 'syscall IR profile')]:
+            self.save(self.syscall_cmd, bad)
+            for scope in [('--preflight',), ()]:
+                with self.subTest(cmd=bad, scope=scope), self.assertRaisesRegex(SystemExit, error):
+                    self.run_audit(*scope, *flags)
+        self.save(self.syscall_cmd, cmd)
+        for bad in [self.rust + ' -Cllvm-args=--disable-ra-fsprofile-loader=true src.rs',
+                    self.clang + ' -mllvm=-disable-layout-fsprofile-loader=true src.bc',
+                    'clang -mllvm -salvage-stale-profile=true runner.c -o runner',
+                    'clang -fno-split-machine-functions other.c -o other.o']:
+            self.save('other/.leak.o.cmd', bad)
+            with self.assertRaisesRegex(SystemExit, 'misplaced syscall IR profile'):
                 self.run_audit(*flags)
 
     def test_binder_final_uses_current_rustc_ir_remarks_and_profile(self):
@@ -252,7 +305,9 @@ class CompilerAuditTests(unittest.TestCase):
             for record, unit in self.mlgo_units.items():
                 self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
             run.side_effect = [ir, profile]
-            self.run_audit('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--f2fs-namei-mlgo')
+            self.save(self.syscall_cmd, self.producer(self.syscall, self.syscall_flags))
+            self.run_audit('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--f2fs-namei-mlgo',
+                           '--syscall-ir-profile')
         self.assertEqual(run.call_args_list[1].args[0][1], self.root / (audit.BINDER_UNIT + '.bc'))
         output = (self.root / 'binder-autofdo.current.tsv').read_text()
         self.assertEqual(len(binder.tsv_rows(mapping, output, [remarks])), 9)

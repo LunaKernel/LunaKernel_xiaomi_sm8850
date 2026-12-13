@@ -41,7 +41,11 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **Rust Binder AutoFDO 已纳入基线。** [固定参数](../.env) `RUST_BINDER_REMAP=1`，校验[九项映射](../patches/rust-binder-autofdo.map)摘要，仅向 `rust_binder_main.o` 的 rustc 传参。[命令审计](../tools/audit_compile_commands.py)核对生产与消费阶段、当次 remarks、bitcode 和原始 Profile，生成 `binder-autofdo.current.tsv`。缺项、重复应用或参数外溢即失败，不静默降级。
 
-**MLGO 寄存器分配。** 默认保持 `5fb453e3` 策略：`SM8850_SLUB_DCACHE_MLGO=1` 保留 `mm/slub.o`、`fs/dcache.o`，`SM8850_FAIR_MLGO=1` 追加 `kernel/sched/fair.o`。`SM8850_F2FS_NAMEI_MLGO=0` 仅保留实验入口，显式开启时只追加 `fs/f2fs/namei.o`，不含通用 `fs/namei.o`。预编译和最终审计都要求每个启用对象恰好一次 release advisor。逆序全部关闭则只保留 Binder 映射。
+**MLGO 寄存器分配。** 默认保持 `5fb453e3` 策略：`SM8850_SLUB_DCACHE_MLGO=1` 保留 `mm/slub.o`、`fs/dcache.o`，`SM8850_FAIR_MLGO=1` 追加 `kernel/sched/fair.o`。`SM8850_F2FS_NAMEI_MLGO=0` 仅保留实验入口，显式开启时只追加 `fs/f2fs/namei.o`，不含通用 `fs/namei.o`。预编译和最终审计都要求每个启用对象恰好一次 release advisor。
+
+**arm64 系统调用分发。** `SM8850_SYSCALL_IR_PROFILE=1` 仅对 `arch/arm64/kernel/syscall.o` 在 IR 阶段重匹配原始样本（`-salvage-stale-profile=true`）。LLVM 22 在寄存器分配、块布局、冷热拆分前会重载机器级样本；前两处分别用 `-disable-ra-fsprofile-loader=true`、`-disable-layout-fsprofile-loader=true`，最后一处用 `-fno-split-machine-functions` 取消该对象的拆分。保留原始 `kernel.afdo`、Profi、ExtTSP 和 Kbuild 安全选项，不给它加 MLGO。设为 `0` 回到三对象基线；要只留 Binder 映射，再逆序关闭 MLGO。
+
+复核时用 `llvm-profdata show --sample --function=do_el0_svc "$AUTOFDO_PROFILE"` 对照内联调用链。用同一 Kbuild 命令另加 `-fbasic-block-address-map -mllvm -pgo-analysis-map=all` 生成诊断对象，确认 `llvm-objdump -dr` 的指令和重定位与普通对象一致，再以 `llvm-readobj --bb-addr-map` 对照各范围的块频率、调用点和跳转。不要把两版各自推断的热度当成相同工作量。成品用下方比较器加 `--symbols do_el0_svc do_el0_svc_compat invoke_syscall`，基线另核 `do_el0_svc.cold` 里的调用，不能把块移入主段算成新增调用。
 
 **C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认基线无 advisor，候选仅多一次 `-mllvm -regalloc-enable-advisor=release`（预筛标 `mixed`，不再作为空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
 
