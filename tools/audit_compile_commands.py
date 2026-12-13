@@ -70,11 +70,14 @@ MLGO_ADVISOR = '-regalloc-enable-advisor=release'
 SYSCALL_CMD = 'arch/arm64/kernel/.syscall.o.cmd'
 RCU_CMD = 'kernel/rcu/.tree.o.cmd'
 SCHED_CMD = 'kernel/sched/.core.o.cmd'
-IR_OPTIONS = ('salvage-stale-profile', 'disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
+FS_LOADERS = ('disable-ra-fsprofile-loader', 'disable-layout-fsprofile-loader')
+IR_OPTIONS = ('salvage-stale-profile', *FS_LOADERS)
+LSE_LAYOUT = {'mutex': {'mutex_lock': 'casa', 'mutex_unlock': 'casl'}}
+LSE_CMDS = {name: f'kernel/locking/.{name}.o.cmd' for name in LSE_LAYOUT}
 NOINLINE = {'rcu_read_unlock_special': (RCU_CMD, '__rcu_read_unlock'),
             'free_pcppages_bulk': (PAGE_ALLOC_CMD, 'free_unref_folios')}
 OBJECT_UNITS = {**MLGO_UNITS, SYSCALL_CMD: 'arch/arm64/kernel/syscall', RCU_CMD: 'kernel/rcu/tree',
-                SCHED_CMD: 'kernel/sched/core'}
+                SCHED_CMD: 'kernel/sched/core', **{cmd: 'kernel/locking/' + name for name, cmd in LSE_CMDS.items()}}
 OBJECT_OUTPUTS = {unit + '.o' for unit in OBJECT_UNITS.values()}
 BINDER_CMD = 'drivers/android/binder/.rust_binder_main.o.cmd'
 BINDER_UNIT = 'drivers/android/binder/rust_binder_main'
@@ -82,7 +85,7 @@ THREAD_NEW = f'_RNvMs2_Nt{BINDER_TARGET}6threadNtB5_6Thread3new'
 THREAD_LOOKUP = f'_RNvMs4_Nt{BINDER_TARGET}7processNtB5_7Process18get_current_thread'
 
 
-def check_object_flags(mlgo, syscall, attributes, relative, wrappers, tool, args, llvm, profile, common_llvm):
+def check_object_flags(mlgo, ir_options, attributes, relative, wrappers, tool, args, llvm, profile, common_llvm):
     unit = OBJECT_UNITS.get(relative)
     overrides = [flag for flag in llvm if flag.lstrip('-').partition('=')[0] in
                  ('force-attribute', 'force-remove-attribute', 'forceattrs-csv-path')]
@@ -97,21 +100,24 @@ def check_object_flags(mlgo, syscall, attributes, relative, wrappers, tool, args
                 ('regalloc-enable-advisor', 'regalloc-enable-priority-advisor', 'enable-ml-inliner')]
     if advisors != ([MLGO_ADVISOR] if mlgo and relative in MLGO_UNITS else []):
         return 'missing, duplicate or misplaced MLGO advisor'
-    if relative == SYSCALL_CMD or (unit and overrides):
+    if relative in ir_options or (unit and overrides):
         # Kbuild 先加 split，只有 syscall.o 可以在其后抵消。核对完整 LLVM 参数，拒绝后加覆盖。
         split = ['-fsplit-machine-functions']
         expected = [*common_llvm, '-enable-fs-discriminator=true', '-improved-fs-discriminator=true',
                     *advisors, *overrides]
-        if relative == SYSCALL_CMD and syscall:
+        options = ir_options.get(relative, ())
+        if relative == SYSCALL_CMD and options:
             split.append('-fno-split-machine-functions')
-            expected.extend('-' + opt + '=true' for opt in IR_OPTIONS)
+        expected.extend('-' + opt + '=true' for opt in options)
         actual = [a for a in args if a in ('-fsplit-machine-functions', '-fno-split-machine-functions')]
         if (llvm != expected or actual != split
                 or '-fdebug-info-for-profiling' not in args or '-fno-debug-info-for-profiling' in args):
+            if relative in LSE_CMDS.values():
+                return 'invalid LSE layout flags'
             return 'invalid syscall IR profile flags' if relative == SYSCALL_CMD else 'invalid slow path flags'
     elif ('-fno-split-machine-functions' in args
           or any(flag.lstrip('-').partition('=')[0] in IR_OPTIONS for flag in llvm)):
-        return 'misplaced syscall IR profile flags'
+        return 'misplaced IR profile or machine layout flags'
     if (any('align' in flag.partition('=')[0] for flag in llvm)
             or any(a.startswith(('-falign-', '-fno-align-')) and a != '-falign-functions=4' for a in args)):
         return 'unexpected alignment flags'
@@ -149,6 +155,26 @@ def audit_noinline(root, toolchain, name):
     if (re.findall(r'^[0-9a-f]+ <([^>]+)>:$', text, re.M) != [caller]
             or sum(target in symbols for target in targets) != 1):
         raise SystemExit(f'{unit}.o: expected one direct call from {caller} to {name}')
+
+
+def audit_lse_layout(root, toolchain, name):
+    # alternatives 会把跳往 LL/SC 的 b 替换为 nop。常规路径不能再跳到独立的 LSE 块。
+    obj = OBJECT_UNITS[LSE_CMDS[name]] + '.o'
+    targets = LSE_LAYOUT[name]
+    text = subprocess.check_output([pathlib.Path(toolchain) / 'bin/llvm-objdump', '-d',
+                                    '--disassemble-symbols=' + ','.join(targets), root / obj], text=True, timeout=30)
+    parts = re.split(r'^[0-9a-f]+ <([^>]+)>:$', text, flags=re.M)
+    if sorted(parts[1::2]) != sorted(targets):
+        raise SystemExit(f'{obj}: unexpected LSE layout symbols')
+    for symbol, body in zip(parts[1::2], parts[2::2]):
+        ops = re.findall(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+([\w.]+)', body, re.M)
+        atom = targets[symbol]
+        load, store = ('ldaxr', 'stxr') if atom == 'casa' else ('ldxr', 'stlxr')
+        end = ops.index('retaa') if 'retaa' in ops else 0
+        fast, fallback = ops[:end], ops[end:]
+        if (fast.count('b') != 1 or fast.count(atom) != 1 or fast.index('b') > fast.index(atom)
+                or load not in fallback or store not in fallback or fallback.index(load) > fallback.index(store)):
+            raise SystemExit(f'{obj}: expected LSE fall-through and LL/SC fallback in {symbol}')
 
 
 def audit_compact(root, toolchain, cmd, name, frame, required_calls):
@@ -276,6 +302,12 @@ def main():
         if name not in NOINLINE or name in noinline:
             raise SystemExit('unknown or duplicate noinline function')
         noinline.append(name)
+    lse = set()
+    while scope and scope[-1].startswith('--lse-layout='):
+        name = scope.pop().partition('=')[2]
+        if name not in LSE_LAYOUT or name in lse:
+            raise SystemExit('unknown or duplicate LSE layout object')
+        lse.add(name)
     migrate = scope[-1:] == ['--migrate-compact']
     if migrate:
         scope.pop()
@@ -302,6 +334,8 @@ def main():
         raise SystemExit('compact dput requires fair MLGO')
     if migrate and not fair:
         raise SystemExit('compact migrate_enable requires fair MLGO')
+    if lse and not fair:
+        raise SystemExit('LSE layout requires fair MLGO')
     if f2fs_namei and not fair:
         raise SystemExit('F2FS namei MLGO requires fair MLGO')
     if fair:
@@ -328,6 +362,8 @@ def main():
     expected_layout = shlex.split(layout_flags)
     expected_autofdo = shlex.split(autofdo_flags)
     common_llvm = expected_layout + expected_autofdo
+    ir_options = {SYSCALL_CMD: IR_OPTIONS if syscall else ()}
+    ir_options.update({cmd: FS_LOADERS if name in lse else () for name, cmd in LSE_CMDS.items()})
     attributes = collections.defaultdict(list)
     for name in reversed(noinline):
         cmd, _ = NOINLINE[name]
@@ -385,7 +421,7 @@ def main():
                 source = next((arg for arg in args if arg.endswith(('.c', '.S', '.bc', '.rs'))), '')
                 llvm = llvm_arguments(args, tool)
                 enabled = {FAIR_CMD: fair, F2FS_NAMEI_CMD: f2fs_namei, PAGE_ALLOC_CMD: page_alloc}.get(relative, mlgo)
-                issue = check_object_flags(enabled, syscall, attributes, relative, tokens[:compiler],
+                issue = check_object_flags(enabled, ir_options, attributes, relative, tokens[:compiler],
                                            tool, args, llvm, profile, common_llvm)
                 if issue:
                     issues.append(relative + ': ' + issue)
@@ -490,6 +526,8 @@ def main():
         audit_compact(root, toolchain, DCACHE_CMD, 'dput', 48, ('lockref_put_return', 'lockref_mark_dead'))
     if migrate:
         audit_compact(root, toolchain, SCHED_CMD, 'migrate_enable', 64, ('__set_cpus_allowed_ptr', 'preempt_schedule'))
+    for name in sorted(lse):
+        audit_lse_layout(root, toolchain, name)
     if binder and not scope:
         try:
             audit_binder(root, toolchain, profile, audit_dir)

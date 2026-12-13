@@ -30,6 +30,8 @@ class CompilerAuditTests(unittest.TestCase):
     compact = ('-mllvm -force-attribute=dput:minsize -mno-global-merge '
                '-mllvm -force-attribute=__preempt_count_dec_and_test:alwaysinline')
     migrate_flag = '-mllvm -force-attribute=migrate_enable:optsize'
+    lse_flags = '-mllvm -disable-ra-fsprofile-loader=true -mllvm -disable-layout-fsprofile-loader=true'
+    lock_units = {'kernel/locking/.mutex.o.cmd': 'kernel/locking/mutex'}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -58,11 +60,13 @@ class CompilerAuditTests(unittest.TestCase):
         self.save(self.rcu_cmd, self.producer(self.rcu))
         self.save(self.page_cmd, self.producer(self.page))
         self.save(audit.SCHED_CMD, self.producer('kernel/sched/core'))
+        for record, unit in self.lock_units.items():
+            self.save(record, self.producer(unit))
         self.argv = ['audit', str(self.root), self.profile, 'arch', 'tune', '-neon', str(self.root / 'report.tsv'),
                      'toolchain', layout, '8', autofdo]
 
     def producer(self, unit, extra=''):
-        if unit in (self.syscall, self.rcu, self.page, 'fs/dcache', 'kernel/sched/core'):
+        if unit in (self.syscall, self.rcu, self.page, 'fs/dcache', 'kernel/sched/core', *self.lock_units.values()):
             extra = ('-fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true '
                      '-mllvm -improved-fs-discriminator=true -fsplit-machine-functions ' + extra)
         return (self.clang.replace(' -c ', ' ') + ' -O2 -fprofile-sample-use=prof ' + extra
@@ -71,7 +75,7 @@ class CompilerAuditTests(unittest.TestCase):
     def save(self, name, cmd):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        units = {**self.mlgo_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu,
+        units = {**self.mlgo_units, **self.lock_units, self.syscall_cmd: self.syscall, self.rcu_cmd: self.rcu,
                   self.page_cmd: self.page, audit.SCHED_CMD: 'kernel/sched/core', audit.BINDER_CMD: audit.BINDER_UNIT}
         target = units[name] + '.o' if name in units else 'obj'
         path.write_text(f'savedcmd_{target} := ' + cmd.replace('sample-use=prof', 'sample-use=' + self.profile) + '\n')
@@ -224,7 +228,7 @@ class CompilerAuditTests(unittest.TestCase):
         script = source[:source.index('\nverify_autofdo_compile_commands() {')] + '''
         MAKE_ARGS=() SM8850_SLUB_DCACHE_MLGO=$1 SM8850_FAIR_MLGO=$2 SM8850_F2FS_NAMEI_MLGO=$3 RUST_BINDER_REMAP=$4
         SM8850_SYSCALL_IR_PROFILE=$5 SM8850_NOINLINE=$6 SM8850_PAGE_ALLOC_MLGO=$7
-        SM8850_DPUT_COMPACT=$8 SM8850_MIGRATE_COMPACT=$9
+        SM8850_DPUT_COMPACT=$8 SM8850_MIGRATE_COMPACT=$9 SM8850_LSE_LAYOUT=${10}
         configure_object_flags
         echo "audit:${OBJECT_AUDIT_ARGS[*]}"
         make -s --no-print-directory "${MAKE_ARGS[@]}" recurse
@@ -232,12 +236,14 @@ class CompilerAuditTests(unittest.TestCase):
         (self.root / 'Makefile').write_text('recurse:\n\t+$(MAKE) mm/slub.o fs/dcache.o kernel/sched/fair.o '
                                             'fs/f2fs/namei.o fs/namei.o fs/f2fs/dir.o kernel/futex/syscalls.o '
                                             'arch/arm64/kernel/syscall.o fs/syscall.o kernel/rcu/tree.o fs/tree.o '
-                                            'mm/page_alloc.o fs/page_alloc.o '
+                                            'mm/page_alloc.o fs/page_alloc.o kernel/locking/mutex.o fs/mutex.o '
                                             'kernel/sched/core.o fs/core.o fs/fair.o fs/slub.o rust/kernel.o\n'
                                             '%.o:\n\t@echo "$@:$(CFLAGS_KERNEL)"\n')
 
-        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0', dput='0', migrate='0'):
-            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page, dput, migrate]
+        def probe(base, fair, namei, binder_switch='1', syscall='0', noinline='0', page='0', dput='0', migrate='0',
+                  lse='0'):
+            args = ['bash', '-c', script, 'probe', base, fair, namei, binder_switch, syscall, noinline, page, dput,
+                    migrate, lse]
             return subprocess.run(args, cwd=self.root, capture_output=True, text=True, timeout=10)
 
         flags = '-mllvm -regalloc-enable-advisor=release'
@@ -256,6 +262,7 @@ class CompilerAuditTests(unittest.TestCase):
                     'fs/namei.o:', 'fs/f2fs/dir.o:', 'kernel/futex/syscalls.o:',
                     'arch/arm64/kernel/syscall.o:' + (self.syscall_flags if syscall == '1' else ''),
                     'fs/syscall.o:', 'kernel/rcu/tree.o:', 'fs/tree.o:', 'mm/page_alloc.o:', 'fs/page_alloc.o:',
+                    'kernel/locking/mutex.o:', 'fs/mutex.o:',
                     'kernel/sched/core.o:', 'fs/core.o:', 'fs/fair.o:', 'fs/slub.o:', 'rust/kernel.o:'])
                 if fair == '1':
                     extra = probe(base, fair, namei, syscall=syscall, noinline='rcu_read_unlock_special')
@@ -283,6 +290,15 @@ class CompilerAuditTests(unittest.TestCase):
                     expected[0] = expected[0].replace(' --noinline=', ' --migrate-compact --noinline=', 1)
                     expected[expected.index('kernel/sched/core.o:')] += self.migrate_flag
                     self.assertEqual(migrate.stdout.splitlines(), expected)
+                    locks = probe(base, fair, namei, syscall=syscall, page='1', dput='1', migrate='1', lse='mutex',
+                                  noinline='rcu_read_unlock_special free_pcppages_bulk')
+                    self.assertEqual(locks.returncode, 0, locks.stderr)
+                    expected[0] = expected[0].replace(' --noinline=', ' --lse-layout=mutex --noinline=', 1)
+                    expected[expected.index('kernel/locking/mutex.o:')] += self.lse_flags
+                    self.assertEqual(locks.stdout.splitlines(), expected)
+        for bad in ('', ' ', 'unknown', 'mutex ', 'mutex mutex', 'mutex\nx', 'kernel/locking/mutex.o'):
+            self.assertNotEqual(probe('1', '1', '0', lse=bad).returncode, 0)
+        self.assertNotEqual(probe('1', '0', '0', lse='mutex').returncode, 0)
         for fair, switch in [('0', '1'), ('1', ''), ('1', '2')]:
             self.assertNotEqual(probe('1', fair, '0', dput=switch).returncode, 0)
             self.assertNotEqual(probe('1', fair, '0', migrate=switch).returncode, 0)
@@ -380,7 +396,7 @@ class CompilerAuditTests(unittest.TestCase):
                     'clang -mllvm -salvage-stale-profile=true runner.c -o runner',
                     'clang -fno-split-machine-functions other.c -o other.o']:
             self.save('other/.leak.o.cmd', bad)
-            with self.assertRaisesRegex(SystemExit, 'misplaced syscall IR profile'):
+            with self.assertRaisesRegex(SystemExit, 'misplaced IR profile'):
                 self.run_audit(*flags)
 
     def test_noinline_needs_one_direct_call_and_only_on_rcu_producer(self):
@@ -504,6 +520,49 @@ class CompilerAuditTests(unittest.TestCase):
         self.save(audit.SCHED_CMD, good)
         self.save('fs/.core.o.cmd', self.producer('fs/core', self.migrate_flag))
         with self.assertRaisesRegex(SystemExit, 'misplaced function attribute'):
+            self.run_audit(*flags)
+
+    def test_lse_layout_keeps_split_and_fallback(self):
+        flags = ('--binder-remap', '--slub-dcache-mlgo', '--fair-mlgo', '--lse-layout=mutex')
+        with self.assertRaisesRegex(SystemExit, 'requires fair'):
+            self.run_audit('--preflight', *flags[:2], flags[-1])
+        for invalid in (flags[-1], '--lse-layout=unknown'):
+            with self.assertRaisesRegex(SystemExit, 'unknown or duplicate'):
+                self.run_audit('--preflight', *flags, invalid)
+        for record, unit in self.mlgo_units.items():
+            if unit != 'fs/f2fs/namei':
+                self.save(record, self.producer(unit, '-mllvm -regalloc-enable-advisor=release'))
+        self.save(audit.BINDER_CMD, '; '.join(self.binder_stages()))
+        cmd = 'kernel/locking/.mutex.o.cmd'
+        good = self.producer(self.lock_units[cmd], self.lse_flags)
+        self.save(cmd, good)
+        with self.assertRaisesRegex(SystemExit, 'LSE layout flags'):
+            self.run_audit('--preflight', *flags[:-1])
+        asm = ('0004 <mutex_lock>:\n  8: 1400000d b 0x3c\n  c: c8e97c28 casa x9, x8, [x1]\n'
+               '  20: d65f0bff retaa\n  3c: c85ffc29 ldaxr x9, [x1]\n  44: c80b7c28 stxr w11, x8, [x1]\n'
+               '00e8 <mutex_unlock>:\n  fc: 1400001d b 0x170\n 108: c8a8fc09 casl x8, x9, [x0]\n'
+               ' 120: d65f0bff retaa\n 178: c85f7c08 ldxr x8, [x0]\n 184: c80afc09 stlxr w10, x9, [x0]\n')
+        with mock.patch.object(audit, 'audit_binder'), \
+                mock.patch.object(audit.subprocess, 'check_output', return_value=asm) as dump:
+            self.run_audit('--preflight', *flags)
+            self.run_audit(*flags)
+            self.assertEqual(dump.call_count, 2)
+            self.assertEqual(dump.call_args.args[0][-1], self.root / 'kernel/locking/mutex.o')
+            for bad in (asm + asm, asm.replace('casa', 'cas'), asm.replace('stlxr', 'stxr'),
+                        asm.replace('c: c8e97c28', 'c: 14000003 b 0x18\n  18: c8e97c28')):
+                dump.return_value = bad
+                with self.assertRaisesRegex(SystemExit, 'LSE'):
+                    self.run_audit('--preflight', *flags)
+        for opt in ('', self.syscall_flags, self.lse_flags + ' ' + self.lse_flags,
+                    self.lse_flags.replace('true', 'false'), self.lse_flags.split(' -mllvm')[0],
+                    self.lse_flags + ' -fno-split-machine-functions', self.lse_flags + ' -mllvm -salvage-stale-profile=true'):
+            self.save(cmd, self.producer(self.lock_units[cmd], opt))
+            for scope in (('--preflight',), ()):
+                with self.subTest(opt=opt), self.assertRaisesRegex(SystemExit, 'LSE layout flags'):
+                    self.run_audit(*scope, *flags)
+        self.save(cmd, good)
+        self.save('fs/.mutex.o.cmd', self.producer('fs/mutex', self.lse_flags))
+        with self.assertRaisesRegex(SystemExit, 'misplaced IR profile'):
             self.run_audit(*flags)
 
     def test_page_allocator_mlgo_needs_separate_pcp_drain(self):

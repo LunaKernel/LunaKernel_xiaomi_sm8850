@@ -111,8 +111,13 @@ configure_object_flags() {
     local dput=${SM8850_DPUT_COMPACT:?缺少 dput 紧凑编译开关}
     local migrate=${SM8850_MIGRATE_COMPACT:?缺少 migrate_enable 紧凑编译开关}
     local syscall=${SM8850_SYSCALL_IR_PROFILE:?缺少 arm64 syscall 样本开关}
-    local -a noinline=()
+    local -a noinline=() lse=()
     OBJECT_AUDIT_ARGS=()
+    if [ "${SM8850_LSE_LAYOUT:?缺少 LSE 布局清单}" != 0 ]; then
+        [ "${fair}" = 1 ] || die "LSE 布局须叠加在 fair 基线上"
+        read -r -a lse <<< "${SM8850_LSE_LAYOUT}"
+        [ "${lse[*]}" = "${SM8850_LSE_LAYOUT}" ] || die "LSE 对象名须以单空格分隔"
+    fi
     if [ "${SM8850_NOINLINE:?缺少独立慢路径清单}" != 0 ]; then
         [ "${fair}" = 1 ] || die "独立慢路径须叠加在 fair 基线上"
         read -r -a noinline <<< "${SM8850_NOINLINE}"
@@ -173,6 +178,17 @@ configure_object_flags() {
         flags+=' $(if $(filter kernel/sched/core.o,$@),-mllvm -force-attribute=migrate_enable:optsize)'
         OBJECT_AUDIT_ARGS+=(--migrate-compact)
     fi
+    # 只跳过布局前的两次机器样本重载，保留 IR 样本、冷热拆分和 LL/SC 回退。
+    for name in "${lse[@]}"; do
+        case "${name}" in
+            mutex) target=kernel/locking/mutex.o ;;
+            *) die "不支持的 LSE 布局对象: ${name}" ;;
+        esac
+        [[ " ${OBJECT_AUDIT_ARGS[*]} " != *" --lse-layout=${name} "* ]] || die "重复的 LSE 布局对象: ${name}"
+        flags+=' $(if $(filter '"${target}"',$@),-mllvm -disable-ra-fsprofile-loader=true'
+        flags+=' -mllvm -disable-layout-fsprofile-loader=true)'
+        OBJECT_AUDIT_ARGS+=("--lse-layout=${name}")
+    done
     for name in "${noinline[@]}"; do
         case "${name}" in
             rcu_read_unlock_special) target=kernel/rcu/tree.o ;;
@@ -2009,6 +2025,7 @@ cp -f "${BUILD_DIR}/.config" "${AUDIT_DIR}/config.current"
 
 log_step "先验证新编译器的实际 C、Rust core 与 inline helper 编译路径"
 make -C "${COMMON_DIR}" "${MAKE_ARGS[@]}" rust/core.o rust/kernel.o \
+    kernel/locking/mutex.o \
     kernel/sched/core.o kernel/sched/fair.o kernel/rcu/tree.o mm/filemap.o mm/page_alloc.o mm/slub.o \
     fs/f2fs/node.o fs/f2fs/namei.o fs/dcache.o arch/arm64/kernel/syscall.o -j"${BUILD_JOBS}"
 verify_autofdo_compile_commands --preflight

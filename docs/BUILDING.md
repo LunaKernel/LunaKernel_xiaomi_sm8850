@@ -60,7 +60,9 @@ cmp "$out/exports.tsv" abi/xiaomi17-android17-stock-module-exports.tsv
 
 **恢复任务迁移。** `SM8850_MIGRATE_COMPACT=1` 只给 `kernel/sched/core.o` 加 `migrate_enable:optsize`，不对整个调度核心做尺寸优化。两阶段都核对 64 B 帧以及到 `__set_cpus_allowed_ptr`、`preempt_schedule` 的直接调用。复核时计入亲和性恢复包装器，比较其他亲和性设置入口和 vendor hook；不把整个被调函数标为 `noinline`。
 
-**回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE`、`RUST_BINDER_THREAD_COLD`、`SM8850_DPUT_COMPACT` 和 `SM8850_MIGRATE_COMPACT` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
+**锁的 LSE 布局。** `SM8850_LSE_LAYOUT='mutex'` 仅对列出的 `kernel/locking/` 对象跳过寄存器分配和块布局前的机器样本重载，两项缺一不可。与 syscall 不同，不重匹配 IR，不撤销 Kbuild 的冷热拆分。拆分前仍会重载，最终块权重不能倒推布局时的权重。两阶段检查实际编译参数及 `mutex_lock`、`mutex_unlock` 中 LSE 与 LL/SC 的先后。复核成品时，按 `__alt_instructions` 中指向 `alt_cb_patch_nops` 的 LSE 记录把对应的 `b` 视作 `nop`，并保留未替换对照；另查 vendor 静态键和竞争慢路径。
+
+**回退。** 页分配先将 `SM8850_PAGE_ALLOC_MLGO=0`，再移除清单中的 `free_pcppages_bulk`；其他独立慢路径直接移除函数名，空清单写 `0`。关闭页分配扩展、`SM8850_NOINLINE`、`SM8850_SYSCALL_IR_PROFILE`、`RUST_BINDER_THREAD_COLD`、`SM8850_DPUT_COMPACT`、`SM8850_MIGRATE_COMPACT` 和 `SM8850_LSE_LAYOUT` 即回到三对象基线。要只留 Binder 映射，再逆序关闭 MLGO。
 
 **C 对象离线复验。** 用 [预筛工具](../tools/mi17_mlgo.py)读本次命令审计，不执行 ZIP 中的命令。由同一干净输入树准备真实 Kbuild 对象，在同一输出树、工作目录和环境重放本地已核对的 Clang 阶段。两侧分开命名输出和依赖文件，确认只相差目标参数（例如 MLGO 仅多一次 `-mllvm -regalloc-enable-advisor=release`；已有固定属性或 advisor 均标 `mixed`，不作空白对照）；另对两侧都加 `-fsave-optimization-record '-foptimization-record-passes=regalloc|prologepilog|sample-profile-impl'`。逐对核实工具链和源码身份、配置、Profile、全部命令、依赖路径与内容（含生成头），确认有无记录时各自对象摘要一致。失配即停，不进入正式构建。
 
