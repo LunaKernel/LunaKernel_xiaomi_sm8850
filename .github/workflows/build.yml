@@ -3,6 +3,10 @@ name: Build Luna Kernel
 on:
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: '仅构建、验证和归档，不发送 Telegram 通知'
+        type: boolean
+        default: false
       manager_delivery_artifact_id:
         description: '可选：用于恢复固定官方 Manager 的本仓历史 delivery artifact ID'
         required: false
@@ -212,6 +216,7 @@ jobs:
 
   notify:
     needs: build
+    if: ${{ !inputs.verify_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
