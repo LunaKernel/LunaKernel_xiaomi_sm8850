@@ -15,6 +15,7 @@ import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import mi17_bench as bench
+import mi17_sensitivity as sensitivity
 
 
 class SeriesTests(unittest.TestCase):
@@ -402,6 +403,46 @@ class ControlledTests(unittest.TestCase):
                 bench.parse(bad, 'window')
         with self.assertRaises(ValueError):
             bench.parse(raw, 'fixed')
+
+    def test_isolated_batch_sensitivity_keeps_weights_and_clusters(self):
+        metrics = ('thread_ns', 'wall_ns')
+        rows = [dict(n=1, thread_ns=100, wall_ns=200) for _ in range(50)]
+        rows[1] = dict(n=2, thread_ns=400, wall_ns=300)
+        costs, flagged = sensitivity.cell(rows, metrics)
+        self.assertEqual(flagged, [1])
+        self.assertEqual(costs['thread_ns'][0], 5300/51)
+        self.assertAlmostEqual(costs['thread_ns'][1], 5110/51)
+        self.assertAlmostEqual(costs['wall_ns'][1], 10180/51)
+        self.assertEqual(rows[1]['thread_ns'], 400)
+        rows[2]['wall_ns'] = 500
+        costs, flagged = sensitivity.cell(rows, metrics)
+        self.assertEqual(flagged, [1, 2])
+        for raw, limited in costs.values():
+            self.assertEqual(raw, limited)
+
+    def test_history_uses_matching_anchor_and_reports_uncertainty(self):
+        old, base, _ = self.window_groups()
+        sample = []
+        for i, x in enumerate(old):
+            info = dict(release='6.12.92-android16-luna-g9c89b1c8-4k', notes_sha256='f'*64, boot_sha256='e'*64)
+            sample.append(x | dict(start_utc=x['start_utc'].replace('12:00:', '11:59:'),
+                                   before=x['before'] | info, after=x['after'] | info,
+                                   csv=self.window_csv(10+i, timed_scale=2)))
+            base[i]['csv'] = self.window_csv(5+i, timed_scale=4)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            sensitivity.report(base, sample[::-1], old)
+            self.assertIn('factor=0.250000 estimated=', out.getvalue())
+            self.assertIn('raw=-50.000% limited=-50.000% omit=[-50.000,-50.000]%', out.getvalue())
+            self.assertIn('direction uncertain', out.getvalue())
+            with self.assertRaisesRegex(ValueError, 'same kernel'):
+                sensitivity.report(base, old, sample)
+            with self.assertRaisesRegex(ValueError, 'precede'):
+                sensitivity.report(old, sample, base)
+            with self.assertRaisesRegex(ValueError, 'five records'):
+                sensitivity.report(base, sample[:-1])
+            sample[0]['csv'] = self.window_csv(21, ms=300)
+            with self.assertRaisesRegex(ValueError, 'mixed window durations'):
+                sensitivity.report(base, sample, old)
 
     def window_groups(self):
         idle = dict(idle0='59 10000 9000 0', idle1='61 11600 10500 12000', idle2='63 13200 12000 24000')

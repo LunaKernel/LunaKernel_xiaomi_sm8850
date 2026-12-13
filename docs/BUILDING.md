@@ -75,6 +75,17 @@ python3 tools/mi17_bench.py --mode fixed --compare "$BASE_ZIP" --new "$NEW_ZIP"
 
 累计成本中的 `slow` 按各组自己的批次单位成本中位数 × 1.25 统计。可比路径另列 `slow_vs_base`：用同一核、测试和指标的基线阈值统计新组超限批次，识别整组变慢但组内离群减少的情况。两者都不剔除批次，不替代累计成本或请求尾延迟。
 
+**[离线敏感性复核](../tools/mi17_sensitivity.py)。** `window`、`paths`、`peer` 每组五份原始 JSON，按[基线索引](PERFORMANCE.md#滚动基线)选组。先输出常规对照。追加的 `raw`、`limited`、`omit` 是**成本变化，正值为变慢**。
+
+```bash
+python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${NEW[@]}"
+# 历史样本换算：三个数组同协议，BASE 与 OLD 为同版新旧环境，HIST 来自旧环境
+python3 tools/mi17_sensitivity.py --base "${BASE[@]}" --sample "${HIST[@]}" --old-base "${OLD[@]}"
+```
+
+- 各组按核和测试分格。单位成本偏离中位数超过 `max(5% × 中位数, 4.5 × 1.4826 × MAD)` 的批次双侧标记。每格 50 或 55 批，CPU、wall 合计只标中同一个批次时，副表仅将越界值限至边界，原操作数不变；命中多个则整格不动。阈值是保守的诊断规则，不是概率检验。`trace`、请求尾延迟、双端 CPU 和原始记录均不修剪。
+- `omit` 穷举两侧各去一个完整进程的 25 种原值差异，按实际操作数重算每格再等权；不是跨启动置信区间。历史换算只为便于阅读，逐指标 `estimated = HIST × BASE / OLD`，相对差仍是 `HIST / OLD − 1`；不消除未知干扰。仅对有对应锚点、且确认属于旧环境的样本使用，不外推 100 ms 到 300 ms。
+
 **确需采集时只选相关模式。** 每组须事先获准。核对 `pudding`、SM8850、OTA08、4 KiB、Enforcing 和目标 Image 的完整 `RELEASE`，不要用设备现读值充当预期值。由机主确认无第三方调度干预、启动完成、亮屏、供电与前台稳定，采集中勿操作。记录开机时长，不设固定等待时间。
 
 | 模式 | Zig 宏 / 输出名（位于 `work/tools/`） | 用途与影响 |
