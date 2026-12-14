@@ -260,6 +260,34 @@ declare -F validate_manifest verify_project_patch manifest_group_sequence >/dev/
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assert_success(result)
 
+    def test_source_checks_require_readable_status_and_both_rename_paths(self):
+        script = r'''
+set -euo pipefail
+die() { printf '%s\n' "$1" >&2; exit 1; }
+. "$1"
+"$2" fixture "$3" "$4"
+'''
+        allowed = self.root / 'allowed'
+        allowed.write_text('renamed.txt\n')
+
+        def check(function, repo):
+            return subprocess.run([BASH, '-c', script, 'test', str(ROOT / 'patches/source_checks.sh'),
+                                   function, str(repo), str(allowed)], env=self.env,
+                                  capture_output=True, text=True, timeout=10)
+
+        for function in ('verify_clean_tree', 'verify_allowed_paths'):
+            self.assert_success(check(function, self.target))
+            result = check(function, self.root / 'missing')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('无法读取工作树状态', result.stderr)
+        self.git(self.target, 'mv', 'alpha.txt', 'renamed.txt')
+        result = check('verify_allowed_paths', self.target)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('alpha.txt', result.stderr)
+        allowed.write_text('renamed.txt\nalpha.txt\n')
+        self.assert_success(check('verify_allowed_paths', self.target))
+        self.assertNotEqual(check('verify_clean_tree', self.target).returncode, 0)
+
     def test_patch_rejects_producer_entry(self):
         shutil.copyfile(ROOT / "patches/patch.sh", self.root / "patches/patch.sh")
         result = subprocess.run([BASH, str(self.root / "patches/patch.sh"), "--audit-sources"],
