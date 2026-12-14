@@ -14,6 +14,7 @@ KSU = ('0001 T kernelsu_init\n0002 t disable_seccomp\n0003 T ksu_seccomp_allow_c
        '0004 t ksu_seccomp_clear_cache\n0005 T seccomp_filter_release\n')
 BBG = '0006 t bbg_init\n0007 T bbg_mark_untrusted_cred\n'
 BBR = '0008 t bbr_register\n'
+USB = '000a t dwc3_msm_host_quirk_init\n'
 LOAD = 'Program Headers:\n  LOAD 0x000000 0x0000400000 0x0000400000\n'
 
 
@@ -25,7 +26,7 @@ class FinalSymbolTests(unittest.TestCase):
         self.env = dict(PATH='/usr/bin:/bin', BUILD_DIR='.', CI_TOOLCHAIN_DIR='.', HOST_WORKSPACE_DIR='.',
                         AUDIT_DIR='audit', KSU_DIR='.', KSU_VERSION_CODE='42', BBG_COMMIT='abcdef1234',
                         ENABLE_KERNELSU='1', ENABLE_BBG='1', ENABLE_STAGE5_NETWORK='1')
-        self.write('vmlinux', KSU + BBG + BBR + '0009 t .Llocal$4\n')
+        self.write('vmlinux', KSU + BBG + BBR + USB + '0009 t .Llocal$4\n')
         for obj in OBJECTS:
             self.write(obj, '         U bbg_mark_untrusted_cred\n')
         for name in ('drivers/kernelsu/built-in.a', 'drivers/kernelsu/preinit/runner.elf', 'kernel/seccomp.o',
@@ -67,25 +68,32 @@ class FinalSymbolTests(unittest.TestCase):
         self.assertEqual(set(self.root.rglob('*')) - before, {calls})
 
     def test_config_selects_required_and_forbidden_symbols(self):
-        self.write('vmlinux', BBR + '         U SUSFS_Open_Redirect\n')
+        self.write('vmlinux', USB + BBR + '         U SUSFS_Open_Redirect\n')
         self.check(ENABLE_KERNELSU='0', ENABLE_BBG='0')
-        self.write('vmlinux', KSU)
+        self.write('vmlinux', USB + KSU)
         self.check(ENABLE_BBG='0', ENABLE_STAGE5_NETWORK='0')
         self.check('bbr_register', ENABLE_BBG='0')
+
+    def test_usb_host_quirk_is_built_in_without_optional_components(self):
+        disabled = dict(ENABLE_KERNELSU='0', ENABLE_BBG='0', ENABLE_STAGE5_NETWORK='0')
+        self.write('vmlinux', '0001 T unrelated\n')
+        self.check('dwc3_msm_host_quirk_init (t)', **disabled)
+        self.write('vmlinux', USB)
+        self.check(**disabled)
 
     def test_fail_closed_on_bad_or_partial_nm(self):
         for text in ('', 'not a symbol table\n'):
             self.write('vmlinux', text)
             self.check('没有有效的 llvm-nm 符号记录')
-        self.write('vmlinux', KSU + BBG + BBR + '         U SusFS_Open_Redirect\n')
+        self.write('vmlinux', KSU + BBG + BBR + USB + '         U SusFS_Open_Redirect\n')
         result = self.check('无法从 vmlinux 完整提取', FAIL_NM='./vmlinux')
         self.assertNotIn('不得链接', result.stderr)
         self.check('不得链接已关闭的 SUSFS OPEN_REDIRECT')
 
     def test_preserves_symbol_types_and_provenance(self):
-        self.write('vmlinux', KSU.replace(' T kernelsu_init', ' t kernelsu_init') + BBG + BBR)
+        self.write('vmlinux', KSU.replace(' T kernelsu_init', ' t kernelsu_init') + BBG + BBR + USB)
         self.check('kernelsu_init (T)')
-        self.write('vmlinux', KSU + BBG + BBR + '         U bbg_mark_untrusted_cred\n')
+        self.write('vmlinux', KSU + BBG + BBR + USB + '         U bbg_mark_untrusted_cred\n')
         for obj in OBJECTS:
             self.write(obj, '0007 T bbg_mark_untrusted_cred\n')
             self.check('调用缺失: ' + obj)

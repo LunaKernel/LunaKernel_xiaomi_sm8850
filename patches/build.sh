@@ -612,6 +612,7 @@ verify_susfs_source_state() {
         printf '%s\n' drivers/Kconfig drivers/Makefile drivers/kernelsu
         patch_paths_excluding "${TEGRA_MC_KMI_PATCH_FILE}"
         patch_paths_excluding "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}"
+        patch_paths_excluding "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}"
         patch_paths_excluding "${common_patch}" \
             fs/notify/fdinfo.c
         printf '%s\n' fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
@@ -940,12 +941,12 @@ verify_lsm_slot_capacity() {
 }
 
 verify_final_vmlinux_symbols() {
-    [[ "${ENABLE_KERNELSU}" == 1 || "${ENABLE_BBG}" == 1 || "${ENABLE_STAGE5_NETWORK}" == 1 ]] || return 0
     local verdict
     # 一次读取最终 ELF；读完整个管道才接受结论，不保留或归档 nm 输出。
     verdict="$("${CI_TOOLCHAIN_DIR}/bin/llvm-nm" "${BUILD_DIR}/vmlinux" | LC_ALL=C awk \
         -v ksu="${ENABLE_KERNELSU}" -v bbg="${ENABLE_BBG}" -v bbr="${ENABLE_STAGE5_NETWORK}" '
         BEGIN {
+            need["dwc3_msm_host_quirk_init"] = "t"
             if (ksu == 1) {
                 need["kernelsu_init"] = "T"
                 need["disable_seccomp"] = need["ksu_seccomp_allow_cache"] = "Tt"
@@ -1775,6 +1776,10 @@ verify_project_patch "小米 17 DDR MEMLAT 首次绑定顺序适配" \
     "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" "${MI17_MEMLAT_PATCH_SHA256}" "${MI17_MEMLAT_PATCH_ID}"
 git -C "${COMMON_DIR}" apply --reverse --check "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" || \
     die "小米 17 DDR MEMLAT 顺序适配不完整"
+verify_project_patch "DWC3 OTG 主机 Gen1 限制适配" \
+    "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}" "${SM8850_USB_HOST_PATCH_SHA256}" "${SM8850_USB_HOST_PATCH_ID}"
+git -C "${COMMON_DIR}" apply --reverse --check "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}" || \
+    die "DWC3 OTG 主机 Gen1 限制适配不完整"
 verify_final_source_deltas
 EXPECTED_RELEASE="${COMMON_VERSION}${KERNEL_LOCALVERSION}"
 EXPECTED_VERSION_LINE="Linux version ${EXPECTED_RELEASE} (${KERNEL_BUILD_USER}@${KERNEL_BUILD_HOST}) (${CI_CLANG_VERSION_LINE:?缺少 Clang 版本 pin}, ${CI_LLD_VERSION_TEXT:?缺少 LLD 版本 pin}) #${KERNEL_BUILD_VERSION} SMP PREEMPT ${KERNEL_BUILD_TIMESTAMP}"

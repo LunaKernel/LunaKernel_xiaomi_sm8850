@@ -202,6 +202,10 @@ apply_project_patch_once "小米 17 DDR MEMLAT 首次绑定顺序适配" \
     "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}" \
     "${MI17_MEMLAT_PATCH_SHA256}" "${MI17_MEMLAT_PATCH_ID}"
 
+apply_project_patch_once "DWC3 OTG 主机 Gen1 限制适配" \
+    "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}" \
+    "${SM8850_USB_HOST_PATCH_SHA256}" "${SM8850_USB_HOST_PATCH_ID}"
+
 if [ "${ENABLE_TIMER_BASE_FAST_PATH}" = "1" ]; then
     verify_backport_bundle_patch "${HOST_WORKSPACE_DIR}" "${TIMER_BASE_FAST_PATH_COMMIT}" \
         "${TIMER_BASE_FAST_PATH_PATCH_ID}" \

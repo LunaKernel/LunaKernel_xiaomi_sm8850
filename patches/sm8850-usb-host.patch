@@ -1,0 +1,135 @@
+Subject: [PATCH] usb: dwc3: 按 OTG 链路能力解除单独的主机 Gen1 限制
+
+Luna 自有适配，非上游回移。原厂 dwc3-msm 在 probe 时读取
+host-force-gen1，启动主机时据此设置 FORCE_GEN1。在平台设备
+创建前只移除展开树中的该属性，不改 PHY、角色或寄存器。
+硬件判据参考 dahetaoa/xiaomi-usb-10gbps（MIT），来源见质量清单。
+
+diff --git a/drivers/usb/dwc3/Makefile b/drivers/usb/dwc3/Makefile
+--- a/drivers/usb/dwc3/Makefile
++++ b/drivers/usb/dwc3/Makefile
+@@ -51,6 +51,7 @@
+ obj-$(CONFIG_USB_DWC3_MESON_G12A)	+= dwc3-meson-g12a.o
+ obj-$(CONFIG_USB_DWC3_OF_SIMPLE)	+= dwc3-of-simple.o
+ obj-$(CONFIG_USB_DWC3_ST)		+= dwc3-st.o
++obj-$(CONFIG_OF)			+= dwc3-msm-host-quirk.o
+ obj-$(CONFIG_USB_DWC3_QCOM)		+= dwc3-qcom.o
+ obj-$(CONFIG_USB_DWC3_IMX8MP)		+= dwc3-imx8mp.o
+ obj-$(CONFIG_USB_DWC3_XILINX)		+= dwc3-xilinx.o
+diff --git a/drivers/usb/dwc3/dwc3-msm-host-quirk.c b/drivers/usb/dwc3/dwc3-msm-host-quirk.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/usb/dwc3/dwc3-msm-host-quirk.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/init.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/string.h>
++
++static bool __init path_enabled(struct device_node *node)
++{
++	struct device_node *np __free(device_node) = of_node_get(node);
++
++	for (; np; np = of_get_next_parent(np))
++		if (!of_device_is_available(np))
++			return false;
++	return true;
++}
++
++static bool __init gen1_redriver(const char *s)
++{
++	for (; *s; s++)
++		if (!strncasecmp(s, "ps5160", 6) || !strncasecmp(s, "tusb522", 7) ||
++		    !strncasecmp(s, "ptn36241", 8))
++			return true;
++	return false;
++}
++
++/* Some boards describe a redriver on the bus without a controller phandle. */
++static bool __init has_gen1_redriver(void)
++{
++	struct device_node *np __free(device_node) = NULL;
++	const char *compat;
++
++	for_each_node_with_property(np, "compatible") {
++		int i = 0;
++
++		while (!of_property_read_string_index(np, "compatible", i++, &compat)) {
++			if (gen1_redriver(compat) && path_enabled(np))
++				return true;
++		}
++	}
++	return false;
++}
++
++static bool __init calibrated_ssphy(struct device_node *dwc)
++{
++	static const char * const qmp[] __initconst = {
++		"qcom,usb-ssphy-qmp", "qcom,usb-ssphy-qmp-v1", "qcom,usb-ssphy-qmp-v2",
++		"qcom,usb-ssphy-qmp-dp-combo", "qcom,usb-ssphy-qmp-usb3-or-dp", NULL
++	};
++	struct device_node *phy __free(device_node) = of_parse_phandle(dwc, "usb-phy", 1);
++	const int pair = 2 * sizeof(u32);
++
++	/* The QMP driver consumes separate offset/value pairs for each role. */
++	return phy && path_enabled(phy) && of_device_compatible_match(phy, qmp) &&
++	       !of_device_is_compatible(phy, "usb-nop-xceiv") &&
++	       of_property_present(phy, "usb3,eyegram-tuning") &&
++	       of_property_count_elems_of_size(phy, "qcom,usb3-phy-eye-seq", pair) > 0 &&
++	       of_property_count_elems_of_size(phy, "qcom,host-usb3-phy-eye-seq", pair) > 0;
++}
++
++static bool __init host_cap_only(struct device_node *msm)
++{
++	struct device_node *dwc __free(device_node) = NULL;
++
++	if (of_property_present(msm, "qcom,force-gen1") ||
++	    of_property_present(msm, "ssusb_redriver"))
++		return false;
++
++	/* A graph port can precede the controller in the merged tree. */
++	for_each_available_child_of_node_scoped(msm, child) {
++		if (!of_device_is_compatible(child, "snps,dwc3"))
++			continue;
++		if (dwc)
++			return false;
++		dwc = of_node_get(child);
++	}
++	return dwc && !of_property_present(dwc, "qcom,force-gen1") &&
++	       !of_property_match_string(dwc, "dr_mode", "otg") &&
++	       !of_property_match_string(dwc, "maximum-speed", "super-speed-plus") &&
++	       of_property_count_u32_elems(dwc, "usb-phy") == 2 &&
++	       calibrated_ssphy(dwc) && !has_gen1_redriver();
++}
++
++/* Run before of_platform_default_populate_init (arch_initcall_sync). */
++static int __init dwc3_msm_host_quirk_init(void)
++{
++	struct device_node *msm __free(device_node) = NULL;
++	struct device_node *np __free(device_node) = NULL;
++	struct property *cap;
++	int ret;
++
++	for_each_compatible_node(np, NULL, "qcom,dwc-usb3-msm") {
++		if (!path_enabled(np))
++			continue;
++		if (msm)
++			return 0;
++		msm = of_node_get(np);
++	}
++	if (!msm)
++		return 0;
++
++	cap = of_find_property(msm, "host-force-gen1", NULL);
++	if (!cap || cap->length || !host_cap_only(msm))
++		return 0;
++
++	ret = of_remove_property(msm, cap);
++	if (ret)
++		pr_warn("dwc3-msm: %pOF: cannot remove host-force-gen1: %d\n", msm, ret);
++	else
++		pr_info("dwc3-msm: %pOF: removed host-force-gen1\n", msm);
++	return 0;
++}
++arch_initcall(dwc3_msm_host_quirk_init);
