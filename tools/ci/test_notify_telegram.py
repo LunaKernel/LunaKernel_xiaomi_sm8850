@@ -31,6 +31,9 @@ class NotifyTests(unittest.TestCase):
         self.manifest = self.root / "delivery.json"
         self.write_manifest()
         self.env = {
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_SHA": self.commit,
             "KSU_MANAGER_APK_NAME": self.manager,
             "KSU_MANAGER_APK_SHA256": notify.release_artifacts.sha256(self.root / self.apk),
             "ANDROID17_STOCK_SYSTEM_DLKM_FINGERPRINT":
@@ -87,6 +90,38 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(path, self.root / relative)
             self.assertEqual(caption, f"SHA256: {notify.release_artifacts.sha256(path)}\n"
                                      f"Build: {self.build_id}")
+
+    def test_only_experimental_documents_have_bold_notice_including_retry(self):
+        self.request.stop()
+        success = subprocess.CompletedProcess([], 0, b'{"ok":true,"result":{"message_id":1}}\n200', b'')
+        retry = subprocess.CompletedProcess([], 0, b'{}\n503', b'')
+        for branch, prefix in (("main", ""), ("experimental/mm-compaction", "实验性构建\n")):
+            os.environ["GITHUB_REF"] = "refs/heads/" + branch
+            with self.subTest(branch=branch), mock.patch.object(
+                    notify.subprocess, "run", side_effect=[retry, success, success]) as process:
+                self.run_main()
+                self.assertEqual(process.call_count, 3)
+                for call, name in zip(process.call_args_list, (self.zip, self.zip, self.apk)):
+                    config = call.kwargs["input"].decode().splitlines()
+                    forms = dict(json.loads(line.removeprefix("form-string = ")).split("=", 1)
+                                 for line in config if line.startswith("form-string = "))
+                    digest = notify.release_artifacts.sha256(self.root / name)
+                    self.assertEqual(forms["caption"], prefix + f"SHA256: {digest}\nBuild: {self.build_id}")
+                    self.assertNotIn("parse_mode", forms)
+                    if prefix:
+                        self.assertEqual(json.loads(forms["caption_entities"]),
+                                         [{"type": "bold", "offset": 0, "length": 5}])
+                    else:
+                        self.assertNotIn("caption_entities", forms)
+
+    def test_unknown_ref_or_wrong_trigger_cannot_send(self):
+        for ref in ("", "refs/heads/MAIN", "refs/heads/experimental/mm-compaction-old",
+                    "refs/tags/experimental/mm-compaction", "refs/heads/experimental/other"):
+            with self.subTest(ref=ref), mock.patch.dict(os.environ, GITHUB_REF=ref):
+                self.assert_local_failure()
+        for change in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_SHA": "b" * 40}):
+            with self.subTest(change=change), mock.patch.dict(os.environ, change):
+                self.assert_local_failure()
 
     def test_corrupt_second_file_stops_before_first_send(self):
         (self.root / self.apk).write_bytes(b"corrupt")

@@ -508,6 +508,21 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
                 self.assertFalse((self.temp / "github.output").exists())
                 self.assert_calls([])
 
+    def test_exact_experimental_branch_only_on_manual_dispatch(self):
+        self.prepare_release()
+        self.env["GITHUB_REF"] = "refs/heads/experimental/mm-compaction"
+        for change in ({"GITHUB_REF": self.env["GITHUB_REF"] + "-old"},
+                       {"GITHUB_REF": "refs/heads/experimental/MM-compaction"},
+                       {"GITHUB_REF": "refs/tags/experimental/mm-compaction"},
+                       {"GITHUB_EVENT_NAME": "push"}, {"GITHUB_SHA": "0" * 40}):
+            with self.subTest(change=change):
+                self.assertNotEqual(self.run_step("metadata", **change).returncode, 0)
+                self.assertFalse((self.temp / "github.output").exists())
+        for step in ("metadata", "init", "compile", "export"):
+            with self.subTest(step=step):
+                self.assert_success(self.run_step(step))
+        self.assert_calls(list(PHASES))
+
     def test_metadata_rejects_dirty_tracked_and_untracked_files(self):
         for name in ("patches/patch.sh", "unexpected.txt"):
             with self.subTest(path=name):

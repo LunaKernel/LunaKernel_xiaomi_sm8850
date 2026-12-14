@@ -19,6 +19,8 @@ MAX_UPLOAD_BYTES = 50_000_000
 MAX_RESPONSE_BYTES = 65536
 MAX_ATTEMPTS = 3
 MAX_RETRY_AFTER = 60
+EXPERIMENTAL_REF = "refs/heads/experimental/mm-compaction"
+EXPERIMENTAL_NOTICE = "实验性构建"
 
 
 class NetworkError(RuntimeError):
@@ -118,7 +120,7 @@ def curl_quote(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '\\r').replace('\n', '\\n') + '"'
 
 
-def telegram_request(token, chat_id, path, caption):
+def telegram_request(token, chat_id, path, caption, *, experimental=False):
     # secret 通过 stdin 传入，不进入进程参数；不打印 stderr 或远端响应正文。
     quoted_path = str(path).replace('\\', '\\\\').replace('"', '\\"')
     options = {
@@ -132,6 +134,12 @@ def telegram_request(token, chat_id, path, caption):
     config = "silent\nshow-error\n" + "".join(
         key + " = " + curl_quote(value) + "\n" for key, value in options.items())
     config += "form-string = " + curl_quote("chat_id=" + chat_id) + "\n"
+    if experimental:
+        caption = EXPERIMENTAL_NOTICE + "\n" + caption
+        # Telegram 实体以 UTF-16 码元定位；摘要和构建编号仍按纯文本发送。
+        length = len(EXPERIMENTAL_NOTICE.encode("utf-16-le")) // 2
+        entities = json.dumps([{"type": "bold", "offset": 0, "length": length}])
+        config += "form-string = " + curl_quote("caption_entities=" + entities) + "\n"
     config += "form-string = " + curl_quote("caption=" + caption) + "\n"
     config += "form = " + curl_quote(f'document=@"{quoted_path}";type=application/octet-stream') + "\n"
     try:
@@ -159,11 +167,11 @@ def telegram_request(token, chat_id, path, caption):
     return status, payload
 
 
-def send_document(token, chat_id, path, caption):
+def send_document(token, chat_id, path, caption, *, experimental=False):
     for attempt in range(1, MAX_ATTEMPTS + 1):
         delay = 2 ** (attempt - 1)
         try:
-            status, payload = telegram_request(token, chat_id, path, caption)
+            status, payload = telegram_request(token, chat_id, path, caption, experimental=experimental)
         except NetworkError:
             reason = "网络错误或超时"
         else:
@@ -207,13 +215,18 @@ def main(argv=None):
     if args.check_only:
         print("[OK] AK3 与官方 Manager 的交付身份和摘要通过")
         return
+    # 按本次手动任务的原始 ref 判定，不能从按 SHA 检出的工作区推测分支。
+    ref = os.environ.get("GITHUB_REF")
+    require(ref in ("refs/heads/main", EXPERIMENTAL_REF), "通知分支缺失或不受支持")
+    require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+            os.environ.get("GITHUB_SHA") == args.project_commit, "通知与手动构建身份不符")
     # 两个文件全部通过本地检查后，才访问 secret 并开始发送。
     token = os.environ.get("TG_BOT_TOKEN", "")
     chat_id = os.environ.get("CHAT_ID", "")
     require(re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token), "TG_BOT_TOKEN 缺失或格式错误")
     require(re.fullmatch(r"-?[0-9]+|@[A-Za-z][A-Za-z0-9_]{4,31}", chat_id), "CHAT_ID 缺失或格式错误")
     for path, caption in documents:
-        message_id = send_document(token, chat_id, path, caption)
+        message_id = send_document(token, chat_id, path, caption, experimental=ref == EXPERIMENTAL_REF)
         print(f"[OK] 已发送 {path.name}，message_id={message_id}")
 
 

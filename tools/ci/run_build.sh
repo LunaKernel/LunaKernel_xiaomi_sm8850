@@ -77,8 +77,12 @@ check_input() {
 }
 
 require_run() {
-    [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_REF:-}" == refs/heads/main ]] || \
-        fail '完整构建只接受 main 的 GitHub Actions 手动任务'
+    [[ "${GITHUB_ACTIONS:-}" == true ]] || fail '完整构建只接受 GitHub Actions 任务'
+    # Actions 表达式的字符串比较忽略大小写，这里再次精确核对触发分支。
+    case "${GITHUB_REF:-}" in
+        refs/heads/main|refs/heads/experimental/mm-compaction) ;;
+        *) fail '触发分支不允许完整构建' ;;
+    esac
     [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || fail '完整构建必须手动触发'
     [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] || fail '缺少运行身份'
     [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail '项目提交格式错误'

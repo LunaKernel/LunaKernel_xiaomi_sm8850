@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/experimental/mm-compaction'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
