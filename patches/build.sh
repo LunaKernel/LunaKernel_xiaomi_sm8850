@@ -446,7 +446,7 @@ verify_final_source_deltas() {
     verify_no_hidden_index_flags "KernelSU" "${KSU_DIR}"
     ksu_sha256="$(tracked_diff_sha256 "${KSU_DIR}")"
     bash "${HOST_WORKSPACE_DIR}/patches/independent_backports.sh" \
-        verify-base-diff "${COMMON_DIR}" "${COMMON_BASE_TRACKED_DIFF_SHA256}"
+        verify-base-diff "${COMMON_DIR}" "${COMMON_BASE_TRACKED_DIFF_SHA256}" --mm-compaction
     [ "${ksu_sha256}" = "${KSU_TRACKED_DIFF_SHA256}" ] || \
         die "KernelSU 精确差异指纹不匹配: ${ksu_sha256}"
     log_success "GKI common 基础差异、独立回移层与 KernelSU 精确差异指纹匹配"
@@ -631,6 +631,23 @@ verify_lsm_slot_capacity() {
     log_success "LSM 槽位计数已由目标配置预处理证明: ${expanded}（BBG 1 槽，KernelSU 0 槽）"
 }
 
+verify_mm_compaction_build() {
+    local object
+    for object in page_alloc compaction; do
+        [ -s "${BUILD_DIR}/mm/${object}.o" ] && \
+            grep -Eq '(^|[[:space:]/])mm/mthp_compact\.h([[:space:]]|$)' "${BUILD_DIR}/mm/.${object}.o.cmd" || \
+            die "定向整理对象缺失或未使用公共头文件: mm/${object}.o"
+    done
+    LC_ALL=C awk '
+        NF == 3 && $1 ~ /^[[:xdigit:]]+$/ {
+            if ($2 == "d" && $3 == "mthp_compact_attrs") attrs++
+            if ($2 == "t" && $3 == "mthp_compact_enabled_store") store++
+        }
+        END { exit !(attrs == 1 && store == 1) }
+    ' "${BUILD_DIR}/System.map" || die "System.map 定向整理属性或控制回调缺失或类型异常"
+    log_success "定向整理对象、头文件依赖及链接符号检查通过"
+}
+
 verify_final_vmlinux_symbols() {
     local verdict
     # 一次读取最终 ELF；读完整个管道才接受结论，不保留或归档 nm 输出。
@@ -768,6 +785,7 @@ verify_project_config() {
         RUST RUSTC_CLANG_LLVM_COMPATIBLE RUST_INLINE_HELPERS \
         BPF BPF_JIT BPF_JIT_ALWAYS_ON BPF_UNPRIV_DEFAULT_OFF \
         DEBUG_INFO_BTF DEBUG_INFO_BTF_MODULES \
+        MTHP_COMPACTION \
         FUSE_BPF LTO_NONE BLK_WBT MODULE_ALLOW_BTF_MISMATCH \
         ARM_PKVM_GUEST VFIO_PKVM_IOMMU PKVM_PVIOMMU \
         TMPFS_POSIX_ACL \
@@ -1578,6 +1596,7 @@ bash "${COMMON_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
     --enable TMPFS_POSIX_ACL \
     --enable XZ_DEC_MICROLZMA \
     --enable WQ_POWER_EFFICIENT_DEFAULT \
+    --enable MTHP_COMPACTION \
     --disable BLK_WBT_MQ \
     --enable MODULE_ALLOW_BTF_MISMATCH \
     --enable ARM_PKVM_GUEST \
@@ -1773,6 +1792,7 @@ audit_compare "modules.order.count" "${STAGE_MODULE_COUNT}" "${MODULE_COUNT}"
 audit_compare "modules.order.sha256" "${STAGE_MODULES_ORDER_SHA256}" "${MODULES_ORDER_SHA256}"
 log_success "全量模块通过 modpost (${MODULE_COUNT} 个)，仅链接 ${MODULE_SAMPLE_PATH}，vermagic 后缀与固定 OTA 一致"
 
+verify_mm_compaction_build
 verify_final_vmlinux_symbols
 [ "${ENABLE_KERNELSU}" != "1" ] || verify_kernelsu_build
 [ "${ENABLE_BBG}" != "1" ] || verify_bbg_build

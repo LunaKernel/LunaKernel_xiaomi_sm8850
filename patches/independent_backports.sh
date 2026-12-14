@@ -217,7 +217,7 @@ tracked_index_diff() {
 verify_base_diff() {
 	local tree="$1" expected_base="$2" index_file current_patch replay_patch
 	local actual_final actual_base replay_final manifest one_index one_base
-	local i
+	local i overlay="${3:-}"
 	[[ "${expected_base}" =~ ^[0-9a-f]{64}$ ]] || die "GKI common 基础差异 SHA-256 格式错误"
 	[ "$(git -C "${tree}" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || \
 		die "独立回移目标不是 Git 工作树"
@@ -231,6 +231,15 @@ verify_base_diff() {
 	if [ -s "${current_patch}" ]; then
 		env GIT_INDEX_FILE="${index_file}" git -C "${tree}" \
 			apply --cached "${current_patch}"
+	fi
+	if [ "${overlay}" = --mm-compaction ]; then
+		. "${WORKSPACE_DIR}/patches/mm_compaction.sh"
+		verify_mm_compaction_patch "${tree}"
+		# 普通 git diff 不含补丁新建的头文件；只向临时 index 加入实物，按相反顺序剥离。
+		[ -f "${tree}/${MM_COMPACTION_HEADER}" ] && [ ! -L "${tree}/${MM_COMPACTION_HEADER}" ] && \
+			[ ! -x "${tree}/${MM_COMPACTION_HEADER}" ] || die "定向整理头文件缺失或类型异常"
+		env GIT_INDEX_FILE="${index_file}" git -C "${tree}" add -f -- "${MM_COMPACTION_HEADER}"
+		env GIT_INDEX_FILE="${index_file}" git -C "${tree}" apply --cached --reverse "${MM_COMPACTION_PATCH_FILE}"
 	fi
 	for ((i=${#MANIFESTS[@]} - 1; i >= 0; i--)); do
 		select_manifest "${MANIFESTS[i]}"
@@ -256,6 +265,13 @@ verify_base_diff() {
 		select_manifest "${manifest}"
 		apply_sequence_to_index "${tree}" "${index_file}" forward
 	done
+	if [ "${overlay}" = --mm-compaction ]; then
+		env GIT_INDEX_FILE="${index_file}" git -C "${tree}" apply --cached "${MM_COMPACTION_PATCH_FILE}"
+		env GIT_INDEX_FILE="${index_file}" git -C "${tree}" cat-file blob ":${MM_COMPACTION_HEADER}" | \
+			cmp -s - "${tree}/${MM_COMPACTION_HEADER}" || die "定向整理头文件与补丁重放内容不匹配"
+		# 头文件单独按原始字节验证后，恢复原 tracked_diff 口径。
+		env GIT_INDEX_FILE="${index_file}" git -C "${tree}" update-index --force-remove -- "${MM_COMPACTION_HEADER}"
+	fi
 	tracked_index_diff "${tree}" "${index_file}" > "${replay_patch}"
 	replay_final="$(sha256sum "${replay_patch}" | awk '{ print $1 }')"
 	[ "${replay_final}" = "${actual_final}" ] || \
@@ -308,7 +324,7 @@ verify_applied() {
 }
 
 usage() {
-	printf '用法: %s {verify-manifests|list SOURCE|list-paths|verify-patches|apply TREE|verify-applied TREE|verify-base-diff TREE SHA256}\n' "$0" >&2
+	printf '用法: %s {verify-manifests|list SOURCE|list-paths|verify-patches|apply TREE|verify-applied TREE|verify-base-diff TREE SHA256 [--mm-compaction]}\n' "$0" >&2
 	exit 2
 }
 
@@ -343,8 +359,8 @@ case "${1:-}" in
 		log_success "九月独立回移最终应用状态正确"
 		;;
 	verify-base-diff)
-		[ "$#" = 3 ] || usage
-		verify_base_diff "$2" "$3"
+		[[ "$#" = 3 || ( "$#" = 4 && "$4" = --mm-compaction ) ]] || usage
+		verify_base_diff "$2" "$3" "${4:-}"
 		;;
 	*) usage ;;
 esac

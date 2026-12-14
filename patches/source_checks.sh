@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # patch_external 和 build 各自校验当前源码，不复用上一阶段的检查结果。
-# 仅定义函数；配置、仓库身份、补丁应用和构建策略由调用方负责。
+# 配置、仓库身份、补丁应用和构建策略由调用方负责。
+. "${BASH_SOURCE[0]%/*}/mm_compaction.sh"
 
 verify_project_patch() {
     local label="$1" patch_file="$2" expected_sha256="$3" expected_patch_id="$4"
@@ -27,6 +28,9 @@ verify_common_project_patches() {
         "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}" "${SM8850_USB_HOST_PATCH_SHA256}" "${SM8850_USB_HOST_PATCH_ID}"
     git -C "${COMMON_DIR}" apply --reverse --check "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}" || \
         die "DWC3 OTG 主机 Gen1 限制适配不完整"
+    verify_mm_compaction_patch "${COMMON_DIR}"
+    git -C "${COMMON_DIR}" apply --reverse --check "${MM_COMPACTION_PATCH_FILE}" || \
+        die "定向整理补丁不完整"
 }
 
 verify_clean_tree() {
@@ -191,6 +195,7 @@ verify_susfs_integration() {
         patch_paths_excluding "${TEGRA_MC_KMI_PATCH_FILE}"
         patch_paths_excluding "${HOST_WORKSPACE_DIR}/${MI17_MEMLAT_PATCH}"
         patch_paths_excluding "${HOST_WORKSPACE_DIR}/${SM8850_USB_HOST_PATCH}"
+        mm_compaction_paths
         patch_paths_excluding "${common_patch}" \
             fs/notify/fdinfo.c
         printf '%s\n' fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h

@@ -365,4 +365,9 @@ fi
 bash "${HOST_WORKSPACE_DIR}/patches/independent_backports.sh" \
     apply "${COMMON_DIR}"
 
+. "${HOST_WORKSPACE_DIR}/patches/mm_compaction.sh"
+verify_mm_compaction_paths "${COMMON_DIR}"
+apply_project_patch_once "64 KiB 定向整理" "${MM_COMPACTION_PATCH_FILE}" \
+    "${MM_COMPACTION_PATCH_SHA256}" "${MM_COMPACTION_PATCH_ID}"
+
 log_success "内部 patch 阶段完成"
