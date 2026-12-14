@@ -1,13 +1,27 @@
-# 验收记录
+# 版本验证记录
 
-仅用户确认同一提交、Image SHA-256 与 OTA 后才标记 `accepted`。新交付默认 `awaiting-device`，以交付清单定位；CI、静态核验和[性能采纳](PERFORMANCE.md)不替代功能验收。
+实机结果对应特定的内核 Image 和系统版本。可用[交付清单](BUILDING.md#交付与身份)中的项目提交和 Image SHA-256 核对构建。
 
-## 已验收基准
+## 当前目标：小米 17 · `OS4.0.8.0.XPCCNXM`
+
+### DDR MEMLAT 绑定（实机）
+
+| CI run / attempt | 项目提交 | Image SHA-256 |
+|---|---|---|
+| `49133088401 / 1` | `2c5ee3a972a266ea694ef4fb8d8cb28437d08846` | `8fadbc55934613b78396b21031642b4d3d1c1c60574833b91b6ce1dd8388d8ca` |
+
+该交付通过目标 OTA 模块兼容性检查。2026-12-14 的一次真机启动中，release 与内核注记摘要匹配该构建。早期日志显示，内核等待 32 ms，确认 DDR 绑定后才初始化 `sched_entity_freq`。该模块的 DDR voter 注册返回 `-22`，模块本身初始化成功。DDR、LLCC、DDRQOS 均绑定 `qcom-memlat`，11 个监视器（4 + 3 + 4）均可读。
+
+这份日志记录了[当次绑定顺序](BUILDING.md#小米-17-ddr-绑定验收)。同次启动的[前序负载校准](BUILDING.md#前序负载校准condition-v1)只计入一组完整的五进程样本，中止的三进程批次单独保留。这组数据不能用于推算跨启动成功率、硬件驻留或性能收益。
+
+### USB OTG 主机适配（编译与设备树回放）
+
+`db360a58` 在上述交付之后引入内置 USB 适配。补丁重放、r22 DWC3 对象交叉编译和目标 OTA 的十组合并设备树回放均通过。回放验证了 `host-force-gen1` 属性的移除逻辑；[链路协商速率](BUILDING.md#usb-otg-主机验收)以实际外设的读数为准。
+
+## 历史已验收基准
 
 | 项目提交 | 验收设备与系统 | Image SHA-256 | 状态 |
 |---|---|---|---|
 | `1d3c30f1945ad2c70bbf084886339649b3017123` | 小米 17 `pudding` · `OS4.0.6.0.XPCCNXM` | `2bdae1def07346f10da42449130fa00f26a660eabf2415198a9c671464b9f124` | `accepted`（2026-11-08） |
 
-不向其他 OTA 或 Image 沿用。历史交付与审计路径查 `git log -p -- docs/VALIDATION.md`。
-
-新记录按[真机验证规则](PROJECT_RULES.md#6-真机验证)补充，不覆盖既有产物的结论。
+验收范围见[真机验证规则](PROJECT_RULES.md#6-真机验证)。
