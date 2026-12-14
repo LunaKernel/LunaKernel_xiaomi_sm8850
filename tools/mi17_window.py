@@ -46,11 +46,18 @@ def identity(info):
     return (info['release'], info['version'], info['slot'], info['notes_sha256'], info['boot_sha256'])
 
 
+def group_identity(group):
+    ids = {identity(run[t]) for run in group for t in ('before', 'after')}
+    if len(ids) != 1:
+        raise ValueError('kernel or boot changed within series')
+    return ids.pop()
+
+
 def validate_groups(groups, *, contrast=False):
     identities = []
     for ordered in groups:
         if len(ordered) != 5:
-            raise ValueError('window requires five processes per boot')
+            raise ValueError('expected five processes per boot')
         times = [datetime.datetime.fromisoformat(x['start_utc']) for x in ordered]
         if (any(t.utcoffset() != datetime.timedelta(0) for t in times)
                 or (times[-1] - times[0]).total_seconds() > 150
@@ -60,10 +67,7 @@ def validate_groups(groups, *, contrast=False):
         idle_check(ordered[0]['before'])
         if any('idle0' in x['before'] for x in ordered[1:]):
             raise ValueError('mixed collection series')
-        ids = {identity(x[t]) for x in ordered for t in ('before', 'after')}
-        if len(ids) != 1:
-            raise ValueError('kernel or boot changed within series')
-        identities.append(ids.pop())
+        identities.append(group_identity(ordered))
     if contrast:
         (rel_a, _, slot_a, notes_a, boot_a), (rel_b, _, slot_b, notes_b, boot_b) = identities
         if slot_a != slot_b or boot_a == boot_b or rel_a == rel_b or notes_a == notes_b:

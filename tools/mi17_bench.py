@@ -57,7 +57,8 @@ PATH_COLUMNS = ('round cpu test n wall_ns thread_ns khz_before khz_after minflt 
 SUITES = {'legacy': TESTS, 'fixed': FIXED, 'dynamic': DYNAMIC, 'diag': list(DIAG), 'peer': PEER,
           'paths': list(PATHS), 'rename': list(RENAME)}
 CLAMPED = ('fixed', 'diag', 'peer', 'window', 'paths', 'rename', 'condition')
-IDENTIFIED = ('window', 'rename', 'condition')
+PREFLIGHT = ('window', 'rename', 'condition')
+IDENTIFIED = PREFLIGHT + ('paths', 'peer')
 SWAP = ('pageout_256k', 'refault_256k')
 TAIL = ('binder_ping', 'binder_ping_4k', 'futex_roundtrip', 'futex_cross', 'sleep_500us') + tuple(
     t for t in DIAG if t.startswith('binder_'))
@@ -379,7 +380,7 @@ def record(args, first=None):
     extra = window.IDENTITY if args.mode in IDENTIFIED else ''
     if args.mode == 'condition':
         extra += condition.CONTEXT
-    before = snapshot(adb, (window.IDLE if extra and not first else '') + extra)
+    before = snapshot(adb, (window.IDLE if args.mode in PREFLIGHT and not first else '') + extra)
     print(before['release'], before['state'], before[BATTERY+'status'], before[BATTERY+'temp'], flush=True)
     ready(before)
     if before['release'] != args.release:
@@ -391,13 +392,14 @@ def record(args, first=None):
         fixed_script(before, args.mode)  # 上传前排除不可用频点
     data = dict(start_utc=start.isoformat(), binary_sha256=sha, before=before, mode=args.mode, complete=False,
                 controller_sha256=hashlib.sha256(CONTROL.read_bytes()).hexdigest())
-    if args.mode == 'condition':
+    if args.mode in ('condition', 'paths', 'peer'):
         data['series_utc'] = (first or data)['start_utc']
     if args.mode in IDENTIFIED:
-        if not first:
+        if args.mode in PREFLIGHT and not first:
             window.idle_check(before)
         identity = window.identity(before)
-        if before['notes_sha256'] != args.notes_sha256 or (first and identity != window.identity(first['before'])):
+        if ((args.mode in PREFLIGHT and before['notes_sha256'] != args.notes_sha256)
+                or (first and identity != window.identity(first['before']))):
             raise ValueError('unexpected kernel notes or changed boot')
         reference = first or (args.repeat_of and args.repeat_of[0])
         if reference and any(data[k] != reference[k] for k in ('binary_sha256', 'controller_sha256')):
@@ -689,6 +691,26 @@ def report_fixed_ping(groups, rows):
         emit('all:equal', totals, 4 * ops)
 
 
+def check_path_peer_groups(groups):
+    # 旧组有的只记 release，有的已记录启动身份；不能按同名 release 推断同一构建。
+    identities = []
+    for group in groups:
+        tagged = any('series_utc' in x for x in group)
+        if tagged:
+            start = min(x['start_utc'] for x in group)
+            if any(x.get('series_utc') != start for x in group):
+                raise ValueError('mixed collection series')
+        if tagged or any(k in x[t] for x in group for t in ('before', 'after')
+                         for k in ('slot', 'boot_sha256', 'notes_sha256')):
+            identities.append(window.group_identity(group))
+        else:
+            print('missing boot and kernel notes: descriptive only; image and boot identity unverified')
+    if len(identities) == 2:
+        a, b = identities
+        if (a[0] == b[0] and a[:-1] != b[:-1]) or (a[-1] == b[-1] and a != b):
+            raise ValueError('conflicting kernel, slot or boot identity')
+
+
 def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
     if window_contrast and (not base or not new or base[0].get('mode') != 'window'):
         raise ValueError('window contrast requires two window series')
@@ -734,7 +756,9 @@ def compare(base, new=None, thp_experiment=False, *, window_contrast=False):
         raise ValueError(f'cross-group environment mismatch: {diff}')
     if thp_experiment:
         print('THP policy experiment, inclusive fault paths:', sorted(diff))
-    if mode in IDENTIFIED:
+    if mode in ('paths', 'peer'):
+        check_path_peer_groups(groups)
+    if mode in PREFLIGHT:
         groups = [sorted(g, key=lambda x: datetime.datetime.fromisoformat(x['start_utc'])) for g in groups]
         different = mode == 'rename' and new is not None and base[0]['before']['release'] != new[0]['before']['release']
         window.validate_groups(groups, contrast=window_contrast or different)
@@ -899,12 +923,12 @@ if __name__ == '__main__':
         parser.error('--window-contrast requires --compare BASE... --new NEW... with window records')
     if args.repeat_of and not (args.serial and args.mode in ('window', 'condition')):
         parser.error('--repeat-of is for window or condition recording only')
-    if args.notes_sha256 and not (args.serial and args.mode in IDENTIFIED):
+    if args.notes_sha256 and not (args.serial and args.mode in PREFLIGHT):
         parser.error('--notes-sha256 is for window/rename/condition recording only')
     if args.serial:
         if not args.mode or not args.release or args.new or args.thp_experiment:
             parser.error('record with --serial SERIAL --release RELEASE --mode fixed|dynamic|diag|peer|window|paths|rename|condition|ui')
-        if args.mode in IDENTIFIED:
+        if args.mode in PREFLIGHT:
             if args.runs != 5 or not re.fullmatch('[0-9a-f]{64}', args.notes_sha256 or ''):
                 parser.error(f'{args.mode} requires --runs 5 and --notes-sha256 SHA256')
             if args.repeat_of:

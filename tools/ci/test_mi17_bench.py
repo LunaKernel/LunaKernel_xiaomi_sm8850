@@ -291,12 +291,57 @@ class ControlledTests(unittest.TestCase):
                      complete=True, control=control) for i in range(6)]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             bench.compare(runs[:3], runs[3:])
+            self.assertIn('image and boot identity unverified', out.getvalue())
             self.assertIn('@2496000kHz peer=CPU7@2880000kHz', out.getvalue())
             self.assertIn('total_cpu_ns all-valid base=112.73 ns/op ops=12672 slow=0/33', out.getvalue())
             for delta in [dict(mode='fixed'), dict(binary_sha256='other'), dict(controller_sha256='other'),
                           dict(control=control | {'restore': '2'}), dict(csv=self.csv('fixed'))]:
                 with self.assertRaises(ValueError):
                     bench.compare(runs[:3], runs[3:5] + [runs[-1] | delta])
+
+    def test_peer_and_paths_keep_boot_and_collection_boundaries(self):
+        base, new, _ = self.window_groups()
+        for i, x in enumerate(base + new):
+            x.update(mode='peer', csv=self.peer_csv(i))
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.compare(base, new)
+            for mode in ('peer', 'paths'):
+                mixed = [x | dict(mode=mode) for x in base[:3] + new[3:]]
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'changed within'):
+                    bench.compare(mixed)
+            with self.assertRaisesRegex(ValueError, 'missing kernel'):
+                bench.compare(base[:-1] + [base[-1] | dict(after=self.info | dict(uptime='101'))])
+            for x in new:
+                x['series_utc'] = new[0]['start_utc']
+            bench.compare(new[::-1])
+            with self.assertRaisesRegex(ValueError, 'mixed collection'):
+                bench.compare(new[:-1] + [new[-1] | dict(series_utc='other')])
+            for x in new:
+                for t in ('before', 'after'):
+                    x[t]['notes_sha256'] = 'f'*64
+            with self.assertRaisesRegex(ValueError, 'conflicting kernel'):
+                bench.compare(base, new)
+            with self.assertRaisesRegex(ValueError, 'same kernel'):
+                sensitivity.report(new, base, base)
+
+    def test_peer_records_identity_without_window_preflight(self):
+        before = self.info | dict(boot='1', slot='_b', notes_sha256='c'*64, boot_sha256='a'*64)
+        before[bench.BATTERY+'status'] = 'Discharging'
+        args = mock.Mock(mode='peer', release=before['release'], repeat_of=None)
+        raw = ''.join(f'@{k}={v}\n' for k, v in self.control().items()) + self.peer_csv()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, 'ROOT', pathlib.Path(tmp)), \
+                mock.patch.object(bench, 'connection'), mock.patch.object(bench, 'binary') as binary, \
+                mock.patch.object(bench, 'snapshot') as probe, mock.patch.object(bench, 'execute') as execute, \
+                contextlib.redirect_stdout(io.StringIO()):
+            binary.return_value.read_bytes.return_value = b'test'
+            probe.side_effect = [before, before | dict(uptime='351'), before | dict(boot_sha256='b'*64)]
+            execute.return_value = raw
+            first = bench.record(args)
+            self.assertEqual(first['series_utc'], first['start_utc'])
+            self.assertEqual(probe.call_args.args[1], bench.window.IDENTITY)
+            with self.assertRaisesRegex(ValueError, 'changed boot'):
+                bench.record(args, first)
+            execute.assert_called_once()
 
     def test_series_rejects_mixed_and_duplicate_data(self):
         runs = [dict(start_utc=str(i), binary_sha256='abc', controller_sha256='xyz', mode='dynamic',

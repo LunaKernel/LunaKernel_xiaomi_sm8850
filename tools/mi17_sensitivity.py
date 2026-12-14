@@ -71,9 +71,8 @@ def report(base, sample, old=None):
     a, b = (g[0]['before'] for g in groups[:2])
     contrast = mode == 'window' and a['release'] != b['release']
     if old is not None:
-        anchor = groups[2][0]['before']
-        if (a['release'], a['version']) != (anchor['release'], anchor['version']):
-            raise ValueError('old and current baseline must use the same kernel')
+        if bench.window.group_identity(groups[0])[:-1] != bench.window.group_identity(groups[2])[:-1]:
+            raise ValueError('old and current baseline must use the same kernel and slot')
         if max(datetime.fromisoformat(g[-1]['start_utc']) for g in groups[1:]) >= datetime.fromisoformat(
                 groups[0][0]['start_utc']):
             raise ValueError('historical sample and anchor must precede current baseline')
