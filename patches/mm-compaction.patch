@@ -1,0 +1,850 @@
+diff --git a/include/trace/events/compaction.h b/include/trace/events/compaction.h
+index d05759d1853896d60b563a7ccb57282a16750877..e6fcc74d909b9c4940be7b1e97cdfd7456f33d6a 100644
+--- a/include/trace/events/compaction.h
++++ b/include/trace/events/compaction.h
+@@ -290,6 +290,32 @@ DEFINE_EVENT(mm_compaction_defer_template, mm_compaction_defer_reset,
+ 	TP_ARGS(zone, order)
+ );
+ 
++#ifdef CONFIG_MTHP_COMPACTION
++TRACE_EVENT(mm_compaction_mthp,
++	TP_PROTO(long fragmented, long contiguous, unsigned long migrate_scanned,
++		 unsigned long free_scanned, int ret),
++	TP_ARGS(fragmented, contiguous, migrate_scanned, free_scanned, ret),
++	TP_STRUCT__entry(
++		__field(long, fragmented)
++		__field(long, contiguous)
++		__field(unsigned long, migrate_scanned)
++		__field(unsigned long, free_scanned)
++		__field(int, ret)
++	),
++	TP_fast_assign(
++		__entry->fragmented = fragmented;
++		__entry->contiguous = contiguous;
++		__entry->migrate_scanned = migrate_scanned;
++		__entry->free_scanned = free_scanned;
++		__entry->ret = ret;
++	),
++	TP_printk("fragmented=%ld contiguous=%ld migrate_scanned=%lu free_scanned=%lu ret=%s",
++		  __entry->fragmented, __entry->contiguous,
++		  __entry->migrate_scanned, __entry->free_scanned,
++		  __print_symbolic(__entry->ret, COMPACTION_STATUS))
++);
++#endif
++
+ TRACE_EVENT(mm_compaction_kcompactd_sleep,
+ 
+ 	TP_PROTO(int nid),
+diff --git a/mm/Kconfig b/mm/Kconfig
+index e1ae838dc4ef3a8ff3427eb50c5c98b1b07cc0b1..ffc185a8c4b08cd165f0ae3a3bd893afaed1d048 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -651,6 +651,15 @@ config COMPACT_UNEVICTABLE_DEFAULT
+ 	default 0 if PREEMPT_RT
+ 	default 1
+ 
++config MTHP_COMPACTION
++	bool "Experimental background compaction for 64 KiB folios"
++	depends on ARM64_4K_PAGES && !NUMA && COMPACTION && IRQ_WORK
++	depends on TRANSPARENT_HUGEPAGE && SYSFS
++	help
++	  Track the supply of order-4 and larger buddy blocks and allow
++	  kcompactd to replenish it on demand. The runtime policy is off
++	  by default and does not change the anonymous THP size policy.
++
+ #
+ # support for free page reporting
+ config PAGE_REPORTING
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a7a973685 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -25,6 +25,96 @@
+ #include <linux/psi.h>
+ #include <linux/cpuset.h>
+ #include "internal.h"
++#include "mthp_compact.h"
++
++#ifdef CONFIG_MTHP_COMPACTION
++#include <linux/irq_work.h>
++#include <linux/shmem_fs.h>
++
++struct mthp_stock mthp_stock[MAX_NR_ZONES];
++atomic64_t mthp_alloc_window ____cacheline_aligned_in_smp = ATOMIC64_INIT(0);
++int mthp_compact_mode __read_mostly;
++static int mthp_low_threshold __read_mostly = 32768;
++static int mthp_busy_threshold __read_mostly = 200;
++static int mthp_ratio __read_mostly = 16;
++
++/* Single node only. All transitions use the Normal zone lock. */
++enum mthp_state {
++	MTHP_OFFLINE, MTHP_IDLE, MTHP_PENDING, MTHP_RUNNING, MTHP_CANCELLED,
++};
++
++static enum mthp_state mthp_state;
++static unsigned long mthp_retry;
++
++static void mthp_wake(struct irq_work *work)
++{
++	/* Do not nest scheduler locks under the buddy lock. */
++	wake_up_interruptible(&NODE_DATA(0)->kcompactd_wait);
++}
++
++static DEFINE_IRQ_WORK(mthp_wakeup, mthp_wake);
++
++static bool mthp_busy_locked(void)
++{
++	return mthp_busy(atomic64_read(&mthp_alloc_window), jiffies, mthp_busy_threshold);
++}
++
++void mthp_request_locked(struct zone *zone)
++{
++	lockdep_assert_held(&zone->lock);
++	if (mthp_state != MTHP_IDLE || mthp_compact_mode != 2 ||
++	    time_before(jiffies, mthp_retry) || mthp_busy_locked() ||
++	    !mthp_short(&mthp_stock[ZONE_NORMAL], mthp_low_threshold, mthp_ratio))
++		return;
++	WRITE_ONCE(mthp_state, MTHP_PENDING);
++	irq_work_queue(&mthp_wakeup);
++}
++
++static bool mthp_pending(void)
++{
++	return READ_ONCE(mthp_state) == MTHP_PENDING;
++}
++
++static bool mthp_interrupted(pg_data_t *pgdat)
++{
++	return READ_ONCE(mthp_state) != MTHP_RUNNING || kthread_should_stop() ||
++		freezing(current) || READ_ONCE(pgdat->kcompactd_max_order) > 0 ||
++		READ_ONCE(pgdat->proactive_compact_trigger);
++}
++
++static void mthp_set_online(pg_data_t *pgdat, bool online)
++{
++	struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
++	unsigned long flags;
++
++	spin_lock_irqsave(&zone->lock, flags);
++	mthp_retry = jiffies;
++	WRITE_ONCE(mthp_state, online ? MTHP_IDLE : MTHP_OFFLINE);
++	spin_unlock_irqrestore(&zone->lock, flags);
++}
++
++static bool mthp_skip_shmem(struct folio *folio)
++{
++	struct address_space *mapping;
++	bool skip;
++
++	if (!READ_ONCE(mthp_compact_mode) || !folio_test_swapbacked(folio) ||
++	    folio_test_anon(folio) || folio_test_swapcache(folio))
++		return false;
++	/* A reference on the folio alone does not pin its mapping. */
++	if (!folio_trylock(folio))
++		return true;
++	mapping = folio_mapping(folio);
++	skip = mapping && shmem_mapping(mapping);
++	folio_unlock(folio);
++	return skip;
++}
++#else
++static inline bool mthp_pending(void) { return false; }
++static inline bool mthp_interrupted(pg_data_t *pgdat) { return false; }
++static inline void mthp_set_online(pg_data_t *pgdat, bool online) {}
++static inline bool mthp_skip_shmem(struct folio *folio) { return false; }
++#endif
+ 
+ #ifdef CONFIG_COMPACTION
+ /*
+@@ -866,6 +956,7 @@ static bool skip_isolation_on_order(int order, int target_order)
+  * @low_pfn:	The first PFN to isolate
+  * @end_pfn:	The one-past-the-last PFN to isolate, within same pageblock
+  * @mode:	Isolation mode to be used.
++ * @targeted:	Stop on failure within an order-4 range for stock replenishment.
+  *
+  * Isolate all pages that can be migrated from the range specified by
+  * [low_pfn, end_pfn). The range is expected to be within same pageblock.
+@@ -878,7 +969,7 @@ static bool skip_isolation_on_order(int order, int target_order)
+  */
+ static int
+ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low_pfn,
+-			unsigned long end_pfn, isolate_mode_t mode)
++			unsigned long end_pfn, isolate_mode_t mode, bool targeted)
+ {
+ 	struct compact_control *cc = cc_ext->cc;
+ 	pg_data_t *pgdat = cc->zone->zone_pgdat;
+@@ -908,7 +999,7 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
+ 			return -EAGAIN;
+ 
+ 		/* async migration should just abort */
+-		if (cc->mode == MIGRATE_ASYNC)
++		if (targeted || cc->mode == MIGRATE_ASYNC)
+ 			return -EAGAIN;
+ 
+ 		reclaim_throttle(pgdat, VMSCAN_THROTTLE_ISOLATED);
+@@ -919,7 +1010,7 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
+ 
+ 	cond_resched();
+ 
+-	if (cc->direct_compaction && (cc->mode == MIGRATE_ASYNC)) {
++	if (targeted || (cc->direct_compaction && cc->mode == MIGRATE_ASYNC)) {
+ 		skip_on_failure = true;
+ 		next_skip_pfn = block_end_pfn(low_pfn, cc->order);
+ 	}
+@@ -1130,6 +1221,8 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
+ 		mapping = folio_mapping(folio);
+ 		if (!mapping && (folio_ref_count(folio) - 1) > folio_mapcount(folio))
+ 			goto isolate_fail_put;
++		if (mapping && !cc->alloc_contig && mthp_skip_shmem(folio))
++			goto isolate_fail_put;
+ 
+ 		/*
+ 		 * Only allow to migrate anonymous pages in GFP_NOFS context
+@@ -1392,7 +1485,7 @@ isolate_migratepages_range(struct compact_control *cc, unsigned long start_pfn,
+ 			continue;
+ 
+ 		ret = isolate_migratepages_block(&cc_ext, pfn, block_end_pfn,
+-						 ISOLATE_UNEVICTABLE);
++						 ISOLATE_UNEVICTABLE, false);
+ 
+ 		if (ret)
+ 			break;
+@@ -1569,7 +1662,7 @@ static int next_search_order(struct compact_control *cc, int order)
+ 	return order;
+ }
+ 
+-static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
++static void fast_isolate_freepages(struct compact_control_ext *cc_ext, bool targeted)
+ {
+ 	struct compact_control *cc = cc_ext->cc;
+ 	unsigned int limit = max(1U, freelist_scan_limit(cc) >> 1);
+@@ -1726,7 +1819,7 @@ static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
+ 		}
+ 	}
+ 
+-	if (highest && highest >= cc->zone->compact_cached_free_pfn) {
++	if (!targeted && highest && highest >= cc->zone->compact_cached_free_pfn) {
+ 		highest -= pageblock_nr_pages;
+ 		cc->zone->compact_cached_free_pfn = highest;
+ 	}
+@@ -1743,7 +1836,7 @@ static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
+  * Based on information in the current compact_control, find blocks
+  * suitable for isolating free pages from and then isolate them.
+  */
+-static void isolate_freepages(struct compact_control_ext *cc_ext)
++static void isolate_freepages(struct compact_control_ext *cc_ext, bool targeted)
+ {
+ 	struct compact_control *cc = cc_ext->cc;
+ 	struct zone *zone = cc->zone;
+@@ -1756,7 +1849,7 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
+ 	bool bypass = false;
+ 
+ 	/* Try a small search of the free lists for a candidate */
+-	fast_isolate_freepages(cc_ext);
++	fast_isolate_freepages(cc_ext, targeted);
+ 	if (cc->nr_freepages)
+ 		return;
+ 
+@@ -1793,8 +1886,11 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
+ 		 * This can iterate a massively long zone without finding any
+ 		 * suitable migration targets, so periodically check resched.
+ 		 */
+-		if (!(block_start_pfn % (COMPACT_CLUSTER_MAX * pageblock_nr_pages)))
++		if (!(block_start_pfn % (COMPACT_CLUSTER_MAX * pageblock_nr_pages))) {
+ 			cond_resched();
++			if (targeted && mthp_interrupted(zone->zone_pgdat))
++				break;
++		}
+ 
+ 		page = pageblock_pfn_to_page(block_start_pfn, block_end_pfn,
+ 									zone);
+@@ -1869,7 +1965,8 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
+  * This is a migrate-callback that "allocates" freepages by taking pages
+  * from the isolated freelists in the block we are migrating to.
+  */
+-static struct folio *compaction_alloc_noprof(struct folio *src, unsigned long data)
++static struct folio *compaction_alloc_noprof(struct folio *src, unsigned long data,
++					     bool targeted)
+ {
+ 	struct compact_control_ext *cc_ext = (struct compact_control_ext *)data;
+ 	struct compact_control *cc = cc_ext->cc;
+@@ -1889,7 +1986,7 @@ again:
+ 	if (start_order == NR_PAGE_ORDERS) {
+ 		if (has_isolated_pages)
+ 			return NULL;
+-		isolate_freepages(cc_ext);
++		isolate_freepages(cc_ext, targeted);
+ 		has_isolated_pages = true;
+ 		goto again;
+ 	}
+@@ -1920,7 +2017,12 @@ again:
+ 
+ static struct folio *compaction_alloc(struct folio *src, unsigned long data)
+ {
+-	return alloc_hooks(compaction_alloc_noprof(src, data));
++	return alloc_hooks(compaction_alloc_noprof(src, data, false));
++}
++
++static struct folio *mthp_compaction_alloc(struct folio *src, unsigned long data)
++{
++	return alloc_hooks(compaction_alloc_noprof(src, data, true));
+ }
+ 
+ /*
+@@ -2119,7 +2221,8 @@ static unsigned long fast_find_migrateblock(struct compact_control *cc)
+  * starting at the block pointed to by the migrate scanner pfn within
+  * compact_control.
+  */
+-static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext)
++static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext,
++					     bool targeted)
+ {
+ 	struct compact_control *cc = cc_ext->cc;
+ 	unsigned long block_start_pfn;
+@@ -2166,8 +2269,11 @@ static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext
+ 		 * many pageblocks unsuitable, so periodically check if we
+ 		 * need to schedule.
+ 		 */
+-		if (!(low_pfn % (COMPACT_CLUSTER_MAX * pageblock_nr_pages)))
++		if (!(low_pfn % (COMPACT_CLUSTER_MAX * pageblock_nr_pages))) {
+ 			cond_resched();
++			if (targeted && mthp_interrupted(cc->zone->zone_pgdat))
++				return ISOLATE_ABORT;
++		}
+ 
+ 		page = pageblock_pfn_to_page(block_start_pfn,
+ 						block_end_pfn, cc->zone);
+@@ -2207,7 +2313,7 @@ static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext
+ 
+ 		/* Perform the isolation */
+ 		if (isolate_migratepages_block(cc_ext, low_pfn, block_end_pfn,
+-						isolate_mode))
++						isolate_mode, targeted))
+ 			return ISOLATE_ABORT;
+ 
+ 		/*
+@@ -2313,7 +2419,29 @@ static bool should_proactive_compact_node(pg_data_t *pgdat)
+ 	return fragmentation_score_node(pgdat) > wmark_high;
+ }
+ 
+-static enum compact_result __compact_finished(struct compact_control *cc)
++#ifdef CONFIG_MTHP_COMPACTION
++static enum compact_result mthp_finished(struct compact_control *cc)
++{
++	struct zone *zone = cc->zone;
++	pg_data_t *pgdat = zone->zone_pgdat;
++	unsigned long flags;
++	enum compact_result ret = COMPACT_PARTIAL_SKIPPED;
++
++	if (mthp_interrupted(pgdat) || kswapd_is_running(pgdat))
++		return ret;
++
++	spin_lock_irqsave(&zone->lock, flags);
++	if (mthp_state == MTHP_RUNNING && !mthp_busy_locked() &&
++	    mthp_stock[ZONE_NORMAL].small >= mthp_low_threshold &&
++	    mthp_stock[ZONE_NORMAL].large >= 0)
++		ret = mthp_short(&mthp_stock[ZONE_NORMAL], mthp_low_threshold, mthp_ratio) ?
++			COMPACT_CONTINUE : COMPACT_SUCCESS;
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return ret;
++}
++#endif
++
++static enum compact_result __compact_finished(struct compact_control *cc, bool targeted)
+ {
+ 	unsigned int order;
+ 	const int migratetype = cc->migratetype;
+@@ -2324,7 +2452,8 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+ 	/* Compaction run completes if the migrate and free scanner meet */
+ 	if (compact_scanners_met(cc)) {
+ 		/* Let the next compaction start anew. */
+-		reset_cached_positions(cc->zone);
++		if (!targeted)
++			reset_cached_positions(cc->zone);
+ 
+ 		/*
+ 		 * Mark that the PG_migrate_skip information should be cleared
+@@ -2362,7 +2491,14 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+ 
+ 	trace_android_vh_compact_bypass(cc, &bypass);
+ 	if (bypass)
+-		return COMPACT_SUCCESS;
++		return targeted ? COMPACT_PARTIAL_SKIPPED : COMPACT_SUCCESS;
++
++#ifdef CONFIG_MTHP_COMPACTION
++	if (targeted) {
++		ret = mthp_finished(cc);
++		goto out;
++	}
++#endif
+ 
+ 	if (is_via_compact_memory(cc->order))
+ 		return COMPACT_CONTINUE;
+@@ -2415,11 +2551,11 @@ out:
+ 	return ret;
+ }
+ 
+-static enum compact_result compact_finished(struct compact_control *cc)
++static enum compact_result compact_finished(struct compact_control *cc, bool targeted)
+ {
+ 	int ret;
+ 
+-	ret = __compact_finished(cc);
++	ret = __compact_finished(cc, targeted);
+ 	trace_mm_compaction_finished(cc->zone, cc->order, ret);
+ 	if (ret == COMPACT_NO_SUITABLE_PAGE)
+ 		ret = COMPACT_CONTINUE;
+@@ -2554,7 +2690,7 @@ compaction_suit_allocation_order(struct zone *zone, unsigned int order,
+ }
+ 
+ static enum compact_result
+-compact_zone(struct compact_control *cc, struct capture_control *capc)
++compact_zone(struct compact_control *cc, struct capture_control *capc, bool targeted)
+ {
+ 	enum compact_result ret;
+ 	unsigned long start_pfn = cc->zone->zone_start_pfn;
+@@ -2584,7 +2720,10 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+ 
+ 	cc->migratetype = gfp_migratetype(cc->gfp_mask);
+ 
+-	if (!is_via_compact_memory(cc->order)) {
++	if (targeted) {
++		if (!compaction_suitable(cc->zone, cc->order, cc->highest_zoneidx))
++			return COMPACT_SKIPPED;
++	} else if (!is_via_compact_memory(cc->order)) {
+ 		ret = compaction_suit_allocation_order(cc->zone, cc->order,
+ 						       cc->highest_zoneidx,
+ 						       cc->alloc_flags);
+@@ -2596,7 +2735,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+ 	 * Clear pageblock skip if there were failures recently and compaction
+ 	 * is about to be retried after being deferred.
+ 	 */
+-	if (compaction_restarting(cc->zone, cc->order))
++	if (!targeted && compaction_restarting(cc->zone, cc->order))
+ 		__reset_isolation_suitable(cc->zone);
+ 
+ 	/*
+@@ -2645,7 +2784,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+ 	/* lru_add_drain_all could be expensive with involving other CPUs */
+ 	lru_add_drain();
+ 
+-	while ((ret = compact_finished(cc)) == COMPACT_CONTINUE) {
++	while ((ret = compact_finished(cc, targeted)) == COMPACT_CONTINUE) {
+ 		int err;
+ 		unsigned long iteration_start_pfn = cc->migrate_pfn;
+ 
+@@ -2664,7 +2803,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+ 		}
+ 
+ rescan:
+-		switch (isolate_migratepages(&cc_ext)) {
++		switch (isolate_migratepages(&cc_ext, targeted)) {
+ 		case ISOLATE_ABORT:
+ 			ret = COMPACT_CONTENDED;
+ 			putback_movable_pages(&cc->migratepages);
+@@ -2695,7 +2834,8 @@ rescan:
+ 		 * properly.
+ 		 */
+ 		nr_migratepages = cc->nr_migratepages;
+-		err = migrate_pages(&cc->migratepages, compaction_alloc,
++		err = migrate_pages(&cc->migratepages,
++				targeted ? mthp_compaction_alloc : compaction_alloc,
+ 				compaction_free, (unsigned long)&cc_ext, cc->mode,
+ 				MR_COMPACTION, &nr_succeeded);
+ 
+@@ -2784,7 +2924,7 @@ out:
+ 		 * Only go back, not forward. The cached pfn might have been
+ 		 * already reset to zone end in compact_finished()
+ 		 */
+-		if (free_pfn > cc->zone->compact_cached_free_pfn)
++		if (!targeted && free_pfn > cc->zone->compact_cached_free_pfn)
+ 			cc->zone->compact_cached_free_pfn = free_pfn;
+ 	}
+ 
+@@ -2832,7 +2972,7 @@ static enum compact_result compact_zone_order(struct zone *zone, int order,
+ 	barrier();
+ 	WRITE_ONCE(current->capture_control, &capc);
+ 
+-	ret = compact_zone(&cc, &capc);
++	ret = compact_zone(&cc, &capc, false);
+ 
+ 	/*
+ 	 * Make sure we hide capture control first before we read the captured
+@@ -2968,7 +3108,7 @@ void compact_node_async(int nid)
+ 
+ 		cc.zone = zone;
+ 
+-		compact_zone(&cc, NULL);
++		compact_zone(&cc, NULL, false);
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(compact_node_async);
+@@ -3013,7 +3153,7 @@ static int compact_node(pg_data_t *pgdat, bool proactive)
+ 
+ 		cc.zone = zone;
+ 
+-		compact_zone(&cc, NULL);
++		compact_zone(&cc, NULL, false);
+ 
+ 		if (proactive) {
+ 			count_compact_events(KCOMPACTD_MIGRATE_SCANNED,
+@@ -3123,7 +3263,7 @@ void compaction_unregister_node(struct node *node)
+ static inline bool kcompactd_work_requested(pg_data_t *pgdat)
+ {
+ 	return pgdat->kcompactd_max_order > 0 || kthread_should_stop() ||
+-		pgdat->proactive_compact_trigger;
++		pgdat->proactive_compact_trigger || mthp_pending();
+ }
+ 
+ static bool kcompactd_node_suitable(pg_data_t *pgdat)
+@@ -3200,7 +3340,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
+ 			return;
+ 
+ 		cc.zone = zone;
+-		status = compact_zone(&cc, NULL);
++		status = compact_zone(&cc, NULL, false);
+ 
+ 		if (status == COMPACT_SUCCESS) {
+ 			compaction_defer_reset(zone, cc.order, false);
+@@ -3264,6 +3404,59 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
+ 	wake_up_interruptible(&pgdat->kcompactd_wait);
+ }
+ 
++#ifdef CONFIG_MTHP_COMPACTION
++static void mthp_do_work(pg_data_t *pgdat)
++{
++	struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
++	struct compact_control cc = {
++		.zone = zone,
++		.order = MTHP_ORDER,
++		.search_order = MTHP_ORDER,
++		.highest_zoneidx = ZONE_NORMAL,
++		.mode = MIGRATE_SYNC_LIGHT,
++		.gfp_mask = GFP_KERNEL,
++		.ignore_skip_hint = true,
++		.no_set_skip_hint = true,
++		.whole_zone = true,
++	};
++	unsigned long flags;
++	bool allowed = true;
++	struct mthp_stock stock;
++	enum compact_result status = COMPACT_SKIPPED;
++
++	spin_lock_irqsave(&zone->lock, flags);
++	if (mthp_state != MTHP_PENDING) {
++		spin_unlock_irqrestore(&zone->lock, flags);
++		return;
++	}
++	WRITE_ONCE(mthp_state, MTHP_RUNNING);
++	spin_unlock_irqrestore(&zone->lock, flags);
++
++	if (populated_zone(zone) && mthp_finished(&cc) == COMPACT_CONTINUE) {
++		trace_android_vh_mm_customize_zone_can_compact(zone, &allowed);
++		if (allowed) {
++			trace_mm_compaction_kcompactd_wake(pgdat->node_id, cc.order,
++							   cc.highest_zoneidx);
++			count_compact_event(KCOMPACTD_WAKE);
++			status = compact_zone(&cc, NULL, true);
++			count_compact_events(KCOMPACTD_MIGRATE_SCANNED, cc.total_migrate_scanned);
++			count_compact_events(KCOMPACTD_FREE_SCANNED, cc.total_free_scanned);
++			trace_android_vh_compaction_exit(pgdat->node_id, cc.order,
++							cc.highest_zoneidx);
++		}
++	}
++
++	/* A failed or vetoed pass must not turn every free into a wakeup. */
++	spin_lock_irqsave(&zone->lock, flags);
++	stock = mthp_stock[ZONE_NORMAL];
++	mthp_retry = jiffies + msecs_to_jiffies(status == COMPACT_SUCCESS ? 20 : 500);
++	WRITE_ONCE(mthp_state, MTHP_IDLE);
++	spin_unlock_irqrestore(&zone->lock, flags);
++	trace_mm_compaction_mthp(stock.small, stock.large, cc.total_migrate_scanned,
++				 cc.total_free_scanned, status);
++}
++#endif
++
+ /*
+  * The background compaction daemon, started as a kernel thread
+  * from the init process.
+@@ -3286,6 +3479,7 @@ static int kcompactd(void *p)
+ 
+ 	pgdat->kcompactd_max_order = 0;
+ 	pgdat->kcompactd_highest_zoneidx = pgdat->nr_zones - 1;
++	mthp_set_online(pgdat, true);
+ 
+ 	while (!kthread_should_stop()) {
+ 		unsigned long pflags;
+@@ -3304,7 +3498,12 @@ static int kcompactd(void *p)
+ 			trace_android_vh_async_psi_bypass(&bypass);
+ 			if (!bypass)
+ 				psi_memstall_enter(&pflags);
+-			kcompactd_do_work(pgdat);
++			if (READ_ONCE(pgdat->kcompactd_max_order) > 0)
++				kcompactd_do_work(pgdat);
++#ifdef CONFIG_MTHP_COMPACTION
++			else if (mthp_pending())
++				mthp_do_work(pgdat);
++#endif
+ 			if (!bypass)
+ 				psi_memstall_leave(&pflags);
+ 			/*
+@@ -3341,6 +3540,7 @@ static int kcompactd(void *p)
+ 			pgdat->proactive_compact_trigger = false;
+ 	}
+ 
++	mthp_set_online(pgdat, false);
+ 	current->flags &= ~PF_KCOMPACTD;
+ 
+ 	return 0;
+@@ -3459,6 +3659,95 @@ static struct ctl_table vm_compaction[] = {
+ 	},
+ };
+ 
++#ifdef CONFIG_MTHP_COMPACTION
++static ssize_t mthp_compact_enabled_show(struct kobject *kobj,
++		struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(mthp_compact_mode));
++}
++
++static ssize_t mthp_compact_enabled_store(struct kobject *kobj,
++		struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
++	unsigned long flags;
++	int mode, err = kstrtoint(buf, 10, &mode);
++
++	if (err)
++		return err;
++	if (mode < 0 || mode > 2)
++		return -EINVAL;
++	spin_lock_irqsave(&zone->lock, flags);
++	if (mode != 2) {
++		if (mthp_state == MTHP_PENDING)
++			WRITE_ONCE(mthp_state, MTHP_IDLE);
++		else if (mthp_state == MTHP_RUNNING)
++			WRITE_ONCE(mthp_state, MTHP_CANCELLED);
++	}
++	WRITE_ONCE(mthp_compact_mode, mode);
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return count;
++}
++
++static struct kobj_attribute mthp_enabled_attr =
++	__ATTR(enabled, 0644, mthp_compact_enabled_show, mthp_compact_enabled_store);
++
++struct mthp_param {
++	struct kobj_attribute attr;
++	int *value;
++	int min;
++};
++
++static ssize_t mthp_param_show(struct kobject *kobj,
++		struct kobj_attribute *attr, char *buf)
++{
++	struct mthp_param *p = container_of(attr, struct mthp_param, attr);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(*p->value));
++}
++
++static ssize_t mthp_param_store(struct kobject *kobj,
++		struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	struct mthp_param *p = container_of(attr, struct mthp_param, attr);
++	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
++	unsigned long flags;
++	int value, err = kstrtoint(buf, 10, &value);
++
++	if (err)
++		return err;
++	if (value < p->min)
++		return -EINVAL;
++	spin_lock_irqsave(&zone->lock, flags);
++	WRITE_ONCE(*p->value, value);
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return count;
++}
++
++#define MTHP_PARAM(name, minimum) \
++	static struct mthp_param mthp_##name##_param = { \
++		.attr = __ATTR(name, 0644, mthp_param_show, mthp_param_store), \
++		.value = &mthp_##name, .min = minimum, \
++	}
++
++MTHP_PARAM(low_threshold, 0);
++MTHP_PARAM(busy_threshold, 0);
++MTHP_PARAM(ratio, 1);
++
++static struct attribute *mthp_compact_attrs[] = {
++	&mthp_enabled_attr.attr,
++	&mthp_low_threshold_param.attr.attr,
++	&mthp_busy_threshold_param.attr.attr,
++	&mthp_ratio_param.attr.attr,
++	NULL,
++};
++
++static const struct attribute_group mthp_compact_group = {
++	.name = "mthp_compact",
++	.attrs = mthp_compact_attrs,
++};
++#endif
++
+ static int __init kcompactd_init(void)
+ {
+ 	int nid;
+@@ -3475,7 +3764,13 @@ static int __init kcompactd_init(void)
+ 	for_each_node_state(nid, N_MEMORY)
+ 		kcompactd_run(nid);
+ 	register_sysctl_init("vm", vm_compaction);
++#ifdef CONFIG_MTHP_COMPACTION
++	if (!mm_kobj)
++		return -ENODEV;
++	return sysfs_create_group(mm_kobj, &mthp_compact_group);
++#else
+ 	return 0;
++#endif
+ }
+ subsys_initcall(kcompactd_init)
+ 
+diff --git a/mm/mthp_compact.h b/mm/mthp_compact.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..95cd34ea1767d5c362580f33a08a3b25ae1baed7
+--- /dev/null
++++ b/mm/mthp_compact.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef MM_MTHP_COMPACT_H
++#define MM_MTHP_COMPACT_H
++
++#ifdef CONFIG_MTHP_COMPACTION
++#include <linux/jiffies.h>
++#include <linux/swap.h>
++
++#define MTHP_ORDER	4
++#define MTHP_WINDOW	5U
++
++/* Protected by the corresponding zone lock. Units are base pages. */
++struct mthp_stock {
++	long small;
++	long large;
++};
++
++extern struct mthp_stock mthp_stock[MAX_NR_ZONES];
++extern atomic64_t mthp_alloc_window;
++extern int mthp_compact_mode;
++void mthp_request_locked(struct zone *zone);
++
++static inline void mthp_account(struct zone *zone, unsigned int order,
++				int mt, int sign)
++{
++	struct mthp_stock *s = &mthp_stock[zone_idx(zone)];
++	long pages = 1L << order;
++
++	if (!migratetype_is_mergeable(mt))
++		return;
++	if (order < MTHP_ORDER)
++		s->small += sign * pages;
++	else
++		s->large += sign * pages;
++}
++
++static inline bool mthp_short(const struct mthp_stock *s, int low, int ratio)
++{
++	return s->small >= low && s->large >= 0 && s->large < s->small / ratio;
++}
++
++/* Publish the start tick and request count together, including on reset. */
++static inline u64 mthp_advance(u64 old, u32 now)
++{
++	if (now - (u32)(old >> 32) > MTHP_WINDOW)
++		return (u64)now << 32;
++	return (u32)old == U32_MAX ? old : old + 1;
++}
++
++static inline bool mthp_busy(u64 window, u32 now, u32 threshold)
++{
++	return now - (u32)(window >> 32) <= MTHP_WINDOW &&
++	       (u32)window > threshold;
++}
++
++static inline void mthp_note_alloc(void)
++{
++	s64 old, next;
++
++	if (likely(!READ_ONCE(mthp_compact_mode)))
++		return;
++	old = atomic64_read(&mthp_alloc_window);
++	do {
++		next = mthp_advance(old, jiffies);
++	} while (!atomic64_try_cmpxchg_relaxed(&mthp_alloc_window, &old, next));
++}
++
++static inline void mthp_after_free(struct zone *zone)
++{
++	if (unlikely(READ_ONCE(mthp_compact_mode) == 2) &&
++	    zone_idx(zone) == ZONE_NORMAL && !current_is_kswapd())
++		mthp_request_locked(zone);
++}
++#else
++static inline void mthp_account(struct zone *zone, unsigned int order,
++				int mt, int sign) {}
++static inline void mthp_note_alloc(void) {}
++static inline void mthp_after_free(struct zone *zone) {}
++#endif
++
++#endif /* MM_MTHP_COMPACT_H */
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 8b6a8fb1dc04a13b9ee2113704c58730179e092e..251a4fa59931f61d1d351fa6133121478ae76114 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -62,6 +62,7 @@
+ 
+ #include <asm/div64.h>
+ #include "internal.h"
++#include "mthp_compact.h"
+ #include "shuffle.h"
+ #include "page_reporting.h"
+ 
+@@ -819,6 +820,7 @@ static inline void __add_to_free_list(struct page *page, struct zone *zone,
+ 	else
+ 		list_add(&page->buddy_list, &area->free_list[migratetype]);
+ 	area->nr_free++;
++	mthp_account(zone, order, migratetype, 1);
+ }
+ 
+ /*
+@@ -837,6 +839,10 @@ static inline void move_to_free_list(struct page *page, struct zone *zone,
+ 		     get_pageblock_migratetype(page), old_mt, 1 << order);
+ 
+ 	list_move_tail(&page->buddy_list, &area->free_list[new_mt]);
++	if (migratetype_is_mergeable(old_mt) != migratetype_is_mergeable(new_mt)) {
++		mthp_account(zone, order, old_mt, -1);
++		mthp_account(zone, order, new_mt, 1);
++	}
+ 
+ 	account_freepages(zone, -(1 << order), old_mt);
+ 	account_freepages(zone, 1 << order, new_mt);
+@@ -857,6 +863,7 @@ static inline void __del_page_from_free_list(struct page *page, struct zone *zon
+ 	__ClearPageBuddy(page);
+ 	set_page_private(page, 0);
+ 	zone->free_area[order].nr_free--;
++	mthp_account(zone, order, migratetype, -1);
+ }
+ 
+ static inline void del_page_from_free_list(struct page *page, struct zone *zone,
+@@ -1036,6 +1043,7 @@ done_merging:
+ 		to_tail = buddy_merge_likely(pfn, buddy_pfn, page, order);
+ 
+ 	__add_to_free_list(page, zone, order, migratetype, to_tail);
++	mthp_after_free(zone);
+ 
+ 	/* Notify page reporting subsystem of freed page */
+ 	if (!(fpi_flags & FPI_SKIP_REPORT_NOTIFY))
+@@ -5285,6 +5293,7 @@ struct page *__alloc_pages_noprof(gfp_t gfp, unsigned int order,
+ 	if (WARN_ON_ONCE_GFP(order > MAX_PAGE_ORDER, gfp))
+ 		return NULL;
+ 
++	mthp_note_alloc();
+ 	gfp &= gfp_allowed_mask;
+ 	/*
+ 	 * Apply scoped allocation constraints. This is mainly about GFP_NOFS
