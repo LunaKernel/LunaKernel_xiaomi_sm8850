@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # 实验补丁单独固定，不改变通用回移包及其输入。
 readonly MM_COMPACTION_PATCH_FILE="${BASH_SOURCE[0]%/*}/mm-compaction.patch"
-readonly MM_COMPACTION_PATCH_SHA256='3de68bf26cd11796b0de2f3fdce0fddd64f1ade1a3f4310c71746366b93f7395'
-readonly MM_COMPACTION_PATCH_ID='974df38f063608eecfe362c8bacf089f0a8905fb'
+readonly MM_COMPACTION_PATCH_SHA256='ae2f33a1957ea099d303a229cb3c55d3da77e60028f7ac33016935e95a6601f7'
+readonly MM_COMPACTION_PATCH_ID='931449674024836eb9fe14e4fd292575e5f50969'
 readonly MM_COMPACTION_HEADER=mm/mthp_compact.h
 
 mm_compaction_paths() {

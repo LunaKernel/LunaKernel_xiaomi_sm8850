@@ -36,7 +36,7 @@ index d05759d1853896d60b563a7ccb57282a16750877..e6fcc74d909b9c4940be7b1e97cdfd74
  
  	TP_PROTO(int nid),
 diff --git a/mm/Kconfig b/mm/Kconfig
-index e1ae838dc4ef3a8ff3427eb50c5c98b1b07cc0b1..ffc185a8c4b08cd165f0ae3a3bd893afaed1d048 100644
+index e1ae838dc4ef3a8ff3427eb50c5c98b1b07cc0b1..ab0a5fbf991554fee7d23409bb6849925840c75b 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
 @@ -651,6 +651,15 @@ config COMPACT_UNEVICTABLE_DEFAULT
@@ -46,7 +46,7 @@ index e1ae838dc4ef3a8ff3427eb50c5c98b1b07cc0b1..ffc185a8c4b08cd165f0ae3a3bd893af
 +config MTHP_COMPACTION
 +	bool "Experimental background compaction for 64 KiB folios"
 +	depends on ARM64_4K_PAGES && !NUMA && COMPACTION && IRQ_WORK
-+	depends on TRANSPARENT_HUGEPAGE && SYSFS
++	depends on TRANSPARENT_HUGEPAGE && SYSFS && SHMEM
 +	help
 +	  Track the supply of order-4 and larger buddy blocks and allow
 +	  kcompactd to replenish it on demand. The runtime policy is off
@@ -56,10 +56,10 @@ index e1ae838dc4ef3a8ff3427eb50c5c98b1b07cc0b1..ffc185a8c4b08cd165f0ae3a3bd893af
  # support for free page reporting
  config PAGE_REPORTING
 diff --git a/mm/compaction.c b/mm/compaction.c
-index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a7a973685 100644
+index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498aa6c57b8 100644
 --- a/mm/compaction.c
 +++ b/mm/compaction.c
-@@ -25,6 +25,96 @@
+@@ -25,6 +25,98 @@
  #include <linux/psi.h>
  #include <linux/cpuset.h>
  #include "internal.h"
@@ -67,7 +67,9 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
 +
 +#ifdef CONFIG_MTHP_COMPACTION
 +#include <linux/irq_work.h>
-+#include <linux/shmem_fs.h>
++
++/* Keep filesystem-private types out of the movable page exports' DWARF. */
++extern bool shmem_mapping(struct address_space *mapping);
 +
 +struct mthp_stock mthp_stock[MAX_NR_ZONES];
 +atomic64_t mthp_alloc_window ____cacheline_aligned_in_smp = ATOMIC64_INIT(0);
@@ -156,7 +158,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  #ifdef CONFIG_COMPACTION
  /*
-@@ -866,6 +956,7 @@ static bool skip_isolation_on_order(int order, int target_order)
+@@ -866,6 +958,7 @@ static bool skip_isolation_on_order(int order, int target_order)
   * @low_pfn:	The first PFN to isolate
   * @end_pfn:	The one-past-the-last PFN to isolate, within same pageblock
   * @mode:	Isolation mode to be used.
@@ -164,7 +166,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
   *
   * Isolate all pages that can be migrated from the range specified by
   * [low_pfn, end_pfn). The range is expected to be within same pageblock.
-@@ -878,7 +969,7 @@ static bool skip_isolation_on_order(int order, int target_order)
+@@ -878,7 +971,7 @@ static bool skip_isolation_on_order(int order, int target_order)
   */
  static int
  isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low_pfn,
@@ -173,7 +175,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	struct compact_control *cc = cc_ext->cc;
  	pg_data_t *pgdat = cc->zone->zone_pgdat;
-@@ -908,7 +999,7 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
+@@ -908,7 +1001,7 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
  			return -EAGAIN;
  
  		/* async migration should just abort */
@@ -182,7 +184,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  			return -EAGAIN;
  
  		reclaim_throttle(pgdat, VMSCAN_THROTTLE_ISOLATED);
-@@ -919,7 +1010,7 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
+@@ -919,7 +1012,7 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
  
  	cond_resched();
  
@@ -191,7 +193,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		skip_on_failure = true;
  		next_skip_pfn = block_end_pfn(low_pfn, cc->order);
  	}
-@@ -1130,6 +1221,8 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
+@@ -1130,6 +1223,8 @@ isolate_migratepages_block(struct compact_control_ext *cc_ext, unsigned long low
  		mapping = folio_mapping(folio);
  		if (!mapping && (folio_ref_count(folio) - 1) > folio_mapcount(folio))
  			goto isolate_fail_put;
@@ -200,7 +202,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		/*
  		 * Only allow to migrate anonymous pages in GFP_NOFS context
-@@ -1392,7 +1485,7 @@ isolate_migratepages_range(struct compact_control *cc, unsigned long start_pfn,
+@@ -1392,7 +1487,7 @@ isolate_migratepages_range(struct compact_control *cc, unsigned long start_pfn,
  			continue;
  
  		ret = isolate_migratepages_block(&cc_ext, pfn, block_end_pfn,
@@ -209,7 +211,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		if (ret)
  			break;
-@@ -1569,7 +1662,7 @@ static int next_search_order(struct compact_control *cc, int order)
+@@ -1569,7 +1664,7 @@ static int next_search_order(struct compact_control *cc, int order)
  	return order;
  }
  
@@ -218,7 +220,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	struct compact_control *cc = cc_ext->cc;
  	unsigned int limit = max(1U, freelist_scan_limit(cc) >> 1);
-@@ -1726,7 +1819,7 @@ static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
+@@ -1726,7 +1821,7 @@ static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
  		}
  	}
  
@@ -227,7 +229,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		highest -= pageblock_nr_pages;
  		cc->zone->compact_cached_free_pfn = highest;
  	}
-@@ -1743,7 +1836,7 @@ static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
+@@ -1743,7 +1838,7 @@ static void fast_isolate_freepages(struct compact_control_ext *cc_ext)
   * Based on information in the current compact_control, find blocks
   * suitable for isolating free pages from and then isolate them.
   */
@@ -236,7 +238,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	struct compact_control *cc = cc_ext->cc;
  	struct zone *zone = cc->zone;
-@@ -1756,7 +1849,7 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
+@@ -1756,7 +1851,7 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
  	bool bypass = false;
  
  	/* Try a small search of the free lists for a candidate */
@@ -245,7 +247,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  	if (cc->nr_freepages)
  		return;
  
-@@ -1793,8 +1886,11 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
+@@ -1793,8 +1888,11 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
  		 * This can iterate a massively long zone without finding any
  		 * suitable migration targets, so periodically check resched.
  		 */
@@ -258,7 +260,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		page = pageblock_pfn_to_page(block_start_pfn, block_end_pfn,
  									zone);
-@@ -1869,7 +1965,8 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
+@@ -1869,7 +1967,8 @@ static void isolate_freepages(struct compact_control_ext *cc_ext)
   * This is a migrate-callback that "allocates" freepages by taking pages
   * from the isolated freelists in the block we are migrating to.
   */
@@ -268,7 +270,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	struct compact_control_ext *cc_ext = (struct compact_control_ext *)data;
  	struct compact_control *cc = cc_ext->cc;
-@@ -1889,7 +1986,7 @@ again:
+@@ -1889,7 +1988,7 @@ again:
  	if (start_order == NR_PAGE_ORDERS) {
  		if (has_isolated_pages)
  			return NULL;
@@ -277,7 +279,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		has_isolated_pages = true;
  		goto again;
  	}
-@@ -1920,7 +2017,12 @@ again:
+@@ -1920,7 +2019,12 @@ again:
  
  static struct folio *compaction_alloc(struct folio *src, unsigned long data)
  {
@@ -291,7 +293,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  }
  
  /*
-@@ -2119,7 +2221,8 @@ static unsigned long fast_find_migrateblock(struct compact_control *cc)
+@@ -2119,7 +2223,8 @@ static unsigned long fast_find_migrateblock(struct compact_control *cc)
   * starting at the block pointed to by the migrate scanner pfn within
   * compact_control.
   */
@@ -301,7 +303,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	struct compact_control *cc = cc_ext->cc;
  	unsigned long block_start_pfn;
-@@ -2166,8 +2269,11 @@ static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext
+@@ -2166,8 +2271,11 @@ static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext
  		 * many pageblocks unsuitable, so periodically check if we
  		 * need to schedule.
  		 */
@@ -314,7 +316,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		page = pageblock_pfn_to_page(block_start_pfn,
  						block_end_pfn, cc->zone);
-@@ -2207,7 +2313,7 @@ static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext
+@@ -2207,7 +2315,7 @@ static isolate_migrate_t isolate_migratepages(struct compact_control_ext *cc_ext
  
  		/* Perform the isolation */
  		if (isolate_migratepages_block(cc_ext, low_pfn, block_end_pfn,
@@ -323,7 +325,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  			return ISOLATE_ABORT;
  
  		/*
-@@ -2313,7 +2419,29 @@ static bool should_proactive_compact_node(pg_data_t *pgdat)
+@@ -2313,7 +2421,29 @@ static bool should_proactive_compact_node(pg_data_t *pgdat)
  	return fragmentation_score_node(pgdat) > wmark_high;
  }
  
@@ -354,7 +356,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	unsigned int order;
  	const int migratetype = cc->migratetype;
-@@ -2324,7 +2452,8 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+@@ -2324,7 +2454,8 @@ static enum compact_result __compact_finished(struct compact_control *cc)
  	/* Compaction run completes if the migrate and free scanner meet */
  	if (compact_scanners_met(cc)) {
  		/* Let the next compaction start anew. */
@@ -364,7 +366,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		/*
  		 * Mark that the PG_migrate_skip information should be cleared
-@@ -2362,7 +2491,14 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+@@ -2362,7 +2493,14 @@ static enum compact_result __compact_finished(struct compact_control *cc)
  
  	trace_android_vh_compact_bypass(cc, &bypass);
  	if (bypass)
@@ -380,7 +382,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  	if (is_via_compact_memory(cc->order))
  		return COMPACT_CONTINUE;
-@@ -2415,11 +2551,11 @@ out:
+@@ -2415,11 +2553,11 @@ out:
  	return ret;
  }
  
@@ -394,7 +396,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  	trace_mm_compaction_finished(cc->zone, cc->order, ret);
  	if (ret == COMPACT_NO_SUITABLE_PAGE)
  		ret = COMPACT_CONTINUE;
-@@ -2554,7 +2690,7 @@ compaction_suit_allocation_order(struct zone *zone, unsigned int order,
+@@ -2554,7 +2692,7 @@ compaction_suit_allocation_order(struct zone *zone, unsigned int order,
  }
  
  static enum compact_result
@@ -403,7 +405,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  {
  	enum compact_result ret;
  	unsigned long start_pfn = cc->zone->zone_start_pfn;
-@@ -2584,7 +2720,10 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+@@ -2584,7 +2722,10 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
  
  	cc->migratetype = gfp_migratetype(cc->gfp_mask);
  
@@ -415,7 +417,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		ret = compaction_suit_allocation_order(cc->zone, cc->order,
  						       cc->highest_zoneidx,
  						       cc->alloc_flags);
-@@ -2596,7 +2735,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+@@ -2596,7 +2737,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
  	 * Clear pageblock skip if there were failures recently and compaction
  	 * is about to be retried after being deferred.
  	 */
@@ -424,7 +426,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		__reset_isolation_suitable(cc->zone);
  
  	/*
-@@ -2645,7 +2784,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+@@ -2645,7 +2786,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
  	/* lru_add_drain_all could be expensive with involving other CPUs */
  	lru_add_drain();
  
@@ -433,7 +435,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		int err;
  		unsigned long iteration_start_pfn = cc->migrate_pfn;
  
-@@ -2664,7 +2803,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+@@ -2664,7 +2805,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
  		}
  
  rescan:
@@ -442,7 +444,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  		case ISOLATE_ABORT:
  			ret = COMPACT_CONTENDED;
  			putback_movable_pages(&cc->migratepages);
-@@ -2695,7 +2834,8 @@ rescan:
+@@ -2695,7 +2836,8 @@ rescan:
  		 * properly.
  		 */
  		nr_migratepages = cc->nr_migratepages;
@@ -452,7 +454,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  				compaction_free, (unsigned long)&cc_ext, cc->mode,
  				MR_COMPACTION, &nr_succeeded);
  
-@@ -2784,7 +2924,7 @@ out:
+@@ -2784,7 +2926,7 @@ out:
  		 * Only go back, not forward. The cached pfn might have been
  		 * already reset to zone end in compact_finished()
  		 */
@@ -461,7 +463,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  			cc->zone->compact_cached_free_pfn = free_pfn;
  	}
  
-@@ -2832,7 +2972,7 @@ static enum compact_result compact_zone_order(struct zone *zone, int order,
+@@ -2832,7 +2974,7 @@ static enum compact_result compact_zone_order(struct zone *zone, int order,
  	barrier();
  	WRITE_ONCE(current->capture_control, &capc);
  
@@ -470,7 +472,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  	/*
  	 * Make sure we hide capture control first before we read the captured
-@@ -2968,7 +3108,7 @@ void compact_node_async(int nid)
+@@ -2968,7 +3110,7 @@ void compact_node_async(int nid)
  
  		cc.zone = zone;
  
@@ -479,7 +481,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  	}
  }
  EXPORT_SYMBOL_GPL(compact_node_async);
-@@ -3013,7 +3153,7 @@ static int compact_node(pg_data_t *pgdat, bool proactive)
+@@ -3013,7 +3155,7 @@ static int compact_node(pg_data_t *pgdat, bool proactive)
  
  		cc.zone = zone;
  
@@ -488,7 +490,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		if (proactive) {
  			count_compact_events(KCOMPACTD_MIGRATE_SCANNED,
-@@ -3123,7 +3263,7 @@ void compaction_unregister_node(struct node *node)
+@@ -3123,7 +3265,7 @@ void compaction_unregister_node(struct node *node)
  static inline bool kcompactd_work_requested(pg_data_t *pgdat)
  {
  	return pgdat->kcompactd_max_order > 0 || kthread_should_stop() ||
@@ -497,7 +499,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  }
  
  static bool kcompactd_node_suitable(pg_data_t *pgdat)
-@@ -3200,7 +3340,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
+@@ -3200,7 +3342,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
  			return;
  
  		cc.zone = zone;
@@ -506,7 +508,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  		if (status == COMPACT_SUCCESS) {
  			compaction_defer_reset(zone, cc.order, false);
-@@ -3264,6 +3404,59 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
+@@ -3264,6 +3406,59 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
  	wake_up_interruptible(&pgdat->kcompactd_wait);
  }
  
@@ -566,7 +568,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  /*
   * The background compaction daemon, started as a kernel thread
   * from the init process.
-@@ -3286,6 +3479,7 @@ static int kcompactd(void *p)
+@@ -3286,6 +3481,7 @@ static int kcompactd(void *p)
  
  	pgdat->kcompactd_max_order = 0;
  	pgdat->kcompactd_highest_zoneidx = pgdat->nr_zones - 1;
@@ -574,7 +576,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  
  	while (!kthread_should_stop()) {
  		unsigned long pflags;
-@@ -3304,7 +3498,12 @@ static int kcompactd(void *p)
+@@ -3304,7 +3500,12 @@ static int kcompactd(void *p)
  			trace_android_vh_async_psi_bypass(&bypass);
  			if (!bypass)
  				psi_memstall_enter(&pflags);
@@ -588,7 +590,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  			if (!bypass)
  				psi_memstall_leave(&pflags);
  			/*
-@@ -3341,6 +3540,7 @@ static int kcompactd(void *p)
+@@ -3341,6 +3542,7 @@ static int kcompactd(void *p)
  			pgdat->proactive_compact_trigger = false;
  	}
  
@@ -596,7 +598,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  	current->flags &= ~PF_KCOMPACTD;
  
  	return 0;
-@@ -3459,6 +3659,95 @@ static struct ctl_table vm_compaction[] = {
+@@ -3459,6 +3661,95 @@ static struct ctl_table vm_compaction[] = {
  	},
  };
  
@@ -692,7 +694,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..cd522292526297b8d8a446d2ad098f3a
  static int __init kcompactd_init(void)
  {
  	int nid;
-@@ -3475,7 +3764,13 @@ static int __init kcompactd_init(void)
+@@ -3475,7 +3766,13 @@ static int __init kcompactd_init(void)
  	for_each_node_state(nid, N_MEMORY)
  		kcompactd_run(nid);
  	register_sysctl_init("vm", vm_compaction);
