@@ -2,7 +2,7 @@ name: Check
 
 on:
   push:
-    branches: [main, experimental/mm-compaction]
+    branches: [main, 'experimental/*']
   pull_request:
     branches: [main]
 

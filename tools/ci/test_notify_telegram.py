@@ -95,7 +95,8 @@ class NotifyTests(unittest.TestCase):
         self.request.stop()
         success = subprocess.CompletedProcess([], 0, b'{"ok":true,"result":{"message_id":1}}\n200', b'')
         retry = subprocess.CompletedProcess([], 0, b'{}\n503', b'')
-        for branch, prefix in (("main", ""), ("experimental/mm-compaction", "实验性构建\n")):
+        for branch, prefix in (("main", ""), ("experimental/mm-compaction", "实验性构建\n"),
+                               ("experimental/page-cache-v2", "实验性构建\n")):
             os.environ["GITHUB_REF"] = "refs/heads/" + branch
             with self.subTest(branch=branch), mock.patch.object(
                     notify.subprocess, "run", side_effect=[retry, success, success]) as process:
@@ -115,8 +116,9 @@ class NotifyTests(unittest.TestCase):
                         self.assertNotIn("caption_entities", forms)
 
     def test_unknown_ref_or_wrong_trigger_cannot_send(self):
-        for ref in ("", "refs/heads/MAIN", "refs/heads/experimental/mm-compaction-old",
-                    "refs/tags/experimental/mm-compaction", "refs/heads/experimental/other"):
+        for ref in ("", "refs/heads/MAIN", "refs/heads/experimental/", "refs/heads/experimental/-x",
+                    "refs/heads/experimental/test-", "refs/heads/experimental/x--y", "refs/heads/experimental/x_y",
+                    "refs/tags/experimental/topic", "refs/heads/experimental/x/y", "refs/heads/experimental/Topic"):
             with self.subTest(ref=ref), mock.patch.dict(os.environ, GITHUB_REF=ref):
                 self.assert_local_failure()
         for change in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_SHA": "b" * 40}):

@@ -4,8 +4,9 @@
 
 ## GitHub Actions
 
-- **本地检查**：在仓库根目录运行 `bash tools/ci/check.sh`，检查差异、脚本语法、单元测试、输入 pin 与工作流。推送到 `main` 或向 `main` 提 PR 时，[轻量检查](../.github/workflows/check.yml)自动运行，不编译内核。
+- **本地检查**：在仓库根目录运行 `bash tools/ci/check.sh`，检查差异、脚本语法、单元测试、输入 pin 与工作流。推送到 `main`、`experimental/*` 或向 `main` 提 PR 时，[轻量检查](../.github/workflows/check.yml)自动运行，不编译内核。
 - **完整构建**：在 Actions 选择 [Build Luna Kernel](https://github.com/LunaKernel/LunaKernel_xiaomi_sm8850/actions/workflows/build.yml) → **Run workflow** → `main`。[构建任务](../.github/workflows/build.yml)在 Linux runner 上从干净提交构建、校验并上传产物，不在主仓打 tag 或创建 GitHub Release。任务摘要列出提交、构建身份、各阶段耗时、缓存命中及参考差异。
+- **实验性构建**：从 `main` 创建 `experimental/<短名>`（如 `experimental/page-cache-v2`），推送后在 **Run workflow** 选择该分支，不需要改工作流。短名只用小写英文字母和数字，词间可用单个连字符，不可嵌套。构建与通知按[原始分支名](../tools/ci/build_ref.py)共同判定，拒绝标签和其他分支。实验构建沿用主线全部校验；发送时两份附件首行均加粗标明 **实验性构建**。合并后从 `main` 重新构建才是正式交付。
 - **仅验证**：离线复核候选时可勾选 `verify_only`，只跳过 `notify`，不改变构建、校验和归档。此类运行不算 Telegram 交付；正式交付保持默认不勾选。
 - **通知**：`notify` 用仓库 secrets `TG_BOT_TOKEN`、`CHAT_ID` 将同次构建的 AK3 ZIP 和官方 Manager APK 发到 Telegram。50 MB 是单个 Telegram 附件的发送上限，不限制 Actions 归档。若只在通知阶段失败，可直接下载同次交付件；若是临时网络错误，先核对是否已部分送达，再在产物有效期内单独重跑通知，无需重新编译。
 

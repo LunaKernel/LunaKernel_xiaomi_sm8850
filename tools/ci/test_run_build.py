@@ -43,6 +43,7 @@ class RunBuildTests(unittest.TestCase):
         self.root = self.temp / "repo"
         (self.root / "tools/ci").mkdir(parents=True)
         shutil.copyfile(PROJECT / "tools/ci/run_build.sh", self.root / "tools/ci/run_build.sh")
+        shutil.copyfile(PROJECT / "tools/ci/build_ref.py", self.root / "tools/ci/build_ref.py")
         shutil.copyfile(PROJECT / "tools/ci/notify_telegram.py", self.root / "tools/ci/notify_telegram.py")
         shutil.copyfile(PROJECT / "tools/release_artifacts.py", self.root / "tools/release_artifacts.py")
         for name in ('ci_dependencies.py', 'tree_sha256.py'):
@@ -508,12 +509,14 @@ AOSP_AUTOFDO_PROFILE_SHA256 KSU_MANAGER_APK_SHA256 COMMON_REPO
                 self.assertFalse((self.temp / "github.output").exists())
                 self.assert_calls([])
 
-    def test_exact_experimental_branch_only_on_manual_dispatch(self):
+    def test_named_experiment_only_on_manual_dispatch(self):
         self.prepare_release()
-        self.env["GITHUB_REF"] = "refs/heads/experimental/mm-compaction"
-        for change in ({"GITHUB_REF": self.env["GITHUB_REF"] + "-old"},
-                       {"GITHUB_REF": "refs/heads/experimental/MM-compaction"},
-                       {"GITHUB_REF": "refs/tags/experimental/mm-compaction"},
+        self.env["GITHUB_REF"] = "refs/heads/experimental/page-cache-v2"
+        for change in ({"GITHUB_REF": "refs/heads/experimental/"},
+                       {"GITHUB_REF": "refs/heads/experimental/nested/topic"},
+                       {"GITHUB_REF": "refs/heads/experimental/Page-cache"},
+                       {"GITHUB_REF": "refs/heads/Experimental/page-cache"},
+                       {"GITHUB_REF": "refs/tags/experimental/page-cache"},
                        {"GITHUB_EVENT_NAME": "push"}, {"GITHUB_SHA": "0" * 40}):
             with self.subTest(change=change):
                 self.assertNotEqual(self.run_step("metadata", **change).returncode, 0)

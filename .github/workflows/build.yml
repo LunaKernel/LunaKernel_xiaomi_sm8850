@@ -24,7 +24,8 @@ jobs:
     permissions:
       contents: read
       actions: read
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/experimental/mm-compaction'
+    # Actions 忽略大小写；metadata 与通知共用 build_ref.py 精确校验原始 ref。
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/experimental/')
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:

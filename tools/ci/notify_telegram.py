@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 
+from build_ref import is_experimental
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_artifacts
 
@@ -19,7 +21,6 @@ MAX_UPLOAD_BYTES = 50_000_000
 MAX_RESPONSE_BYTES = 65536
 MAX_ATTEMPTS = 3
 MAX_RETRY_AFTER = 60
-EXPERIMENTAL_REF = "refs/heads/experimental/mm-compaction"
 EXPERIMENTAL_NOTICE = "实验性构建"
 
 
@@ -216,8 +217,7 @@ def main(argv=None):
         print("[OK] AK3 与官方 Manager 的交付身份和摘要通过")
         return
     # 按本次手动任务的原始 ref 判定，不能从按 SHA 检出的工作区推测分支。
-    ref = os.environ.get("GITHUB_REF")
-    require(ref in ("refs/heads/main", EXPERIMENTAL_REF), "通知分支缺失或不受支持")
+    experimental = is_experimental(os.environ.get("GITHUB_REF"))
     require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
             os.environ.get("GITHUB_SHA") == args.project_commit, "通知与手动构建身份不符")
     # 两个文件全部通过本地检查后，才访问 secret 并开始发送。
@@ -226,7 +226,7 @@ def main(argv=None):
     require(re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token), "TG_BOT_TOKEN 缺失或格式错误")
     require(re.fullmatch(r"-?[0-9]+|@[A-Za-z][A-Za-z0-9_]{4,31}", chat_id), "CHAT_ID 缺失或格式错误")
     for path, caption in documents:
-        message_id = send_document(token, chat_id, path, caption, experimental=ref == EXPERIMENTAL_REF)
+        message_id = send_document(token, chat_id, path, caption, experimental=experimental)
         print(f"[OK] 已发送 {path.name}，message_id={message_id}")
 
 

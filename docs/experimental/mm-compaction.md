@@ -1,6 +1,6 @@
 # 64 KiB 定向整理实验
 
-`experimental/mm-compaction` 在 `571f670d` 上为 [Android 16 / 6.12.92 r22](https://android.googlesource.com/kernel/common/+/b2cdfe5a0a81aee4c60e952f35957cfcfe1ca29f/) 加入[独立补丁](../../patches/mm-compaction.patch)。实验构建编入 `CONFIG_MTHP_COMPACTION`，仅支持 4 KiB 页、非 NUMA。**运行时默认关闭，不会打开 64 KiB 匿名页分配**，也不改变标准 THP 逐阶策略。
+主线已在 [Android 16 / 6.12.92 r22](https://android.googlesource.com/kernel/common/+/b2cdfe5a0a81aee4c60e952f35957cfcfe1ca29f/) 上集成[定向整理补丁](../../patches/mm-compaction.patch)，编入 `CONFIG_MTHP_COMPACTION`，仅支持 4 KiB 页、非 NUMA。**内核运行时默认关闭，不会主动打开 64 KiB 匿名页分配**，也不改变标准 THP 逐阶策略。系统框架可在启动后另行设置。
 
 ## 控制与回退
 
@@ -23,6 +23,6 @@
 
 ## 验证边界
 
-`fcf53794` 的无通知构建 `49263346647` 通过补丁重放、对象与链接检查、103 个模块的 modpost 和 4078 项目标依赖检查。与基点相比，完整符号版本表、目标依赖和模块顺序相同，最终配置仅新增实验开关。实验分支手动构建沿用主线门禁；`verify_only=true` 不通知，正常通知在两份附件首行标明**实验性构建**。
+`fcf53794` 的无通知构建 `49263346647` 通过补丁重放、对象与链接检查、103 个模块的 modpost 和 4078 项目标依赖检查。与基点 `571f670d` 相比，完整符号版本表、目标依赖和模块顺序相同，最终配置仅新增实验开关。此记录仅对应当时的[实验性构建](../BUILDING.md#github-actions)。
 
 宿主测试覆盖判定、接口和模拟交错，不替代启动、实际模块加载或性能验收。应在测试环境固定逐阶分配策略，对照无补丁、关闭、暂停、开启四组，观察连续页库存、分配退回、CPU、内存压力与尾延迟。

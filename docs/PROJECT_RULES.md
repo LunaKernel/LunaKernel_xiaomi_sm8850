@@ -39,7 +39,9 @@
 
 ## 4. 脚本职责
 
-主仓消费固定输入；[ci-dependencies](https://github.com/LunaKernel/ci-dependencies) 按主仓固定提交制作依赖，记录来源、许可证、manifest 和内容摘要。`init.sh` 校验源码、归档、输入绑定和安装树；`patch.sh` 应用项目适配和官方回移，核对 patch-id、允许路径及幂等性；`patch_external.sh` 接入外部组件；`build.sh` 编译、检查、打包。后两阶段分别执行[源码校验](../patches/source_checks.sh)，不复用上次结果。源码树须干净，或能由补丁反向校验与精确差异证明。完整编译仅从 `main` 手动运行 [构建 CI](BUILDING.md#github-actions)。
+主仓消费固定输入；[ci-dependencies](https://github.com/LunaKernel/ci-dependencies) 按主仓固定提交制作依赖，记录来源、许可证、manifest 和内容摘要。`init.sh` 校验源码、归档、输入绑定和安装树；`patch.sh` 应用项目适配和官方回移，核对 patch-id、允许路径及幂等性；`patch_external.sh` 接入外部组件；`build.sh` 编译、检查、打包。后两阶段分别执行[源码校验](../patches/source_checks.sh)，不复用上次结果。源码树须干净，或能由补丁反向校验与精确差异证明。
+
+完整编译仅经[构建 CI](BUILDING.md#github-actions)手动触发：`main` 用于正式交付，`experimental/<短名>` 用于实验验证，沿用同一套门禁。实验分支可执行带通知的工作流，应限制其写权限，派发前核对目标提交及工作流。实验产物不能替代主线交付或实机验收。
 
 | 位置 | 用途与保留规则 |
 | --- | --- |
