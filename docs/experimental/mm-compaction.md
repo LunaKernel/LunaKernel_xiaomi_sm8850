@@ -1,6 +1,6 @@
 # 64 KiB 定向整理实验
 
-主线已在 [Android 16 / 6.12.92 r22](https://android.googlesource.com/kernel/common/+/b2cdfe5a0a81aee4c60e952f35957cfcfe1ca29f/) 上集成[定向整理补丁](../../patches/mm-compaction.patch)，编入 `CONFIG_MTHP_COMPACTION`，仅支持 4 KiB 页、非 NUMA。**内核运行时默认关闭，不会主动打开 64 KiB 匿名页分配**，也不改变标准 THP 逐阶策略。系统框架可在启动后另行设置。
+主线已在 [Android 16 / 6.12.92 r28](https://android.googlesource.com/kernel/common/+/84b18ee52e3b698cd1f626c7b6c66e44c4243db9/) 上集成[定向整理补丁](../../patches/mm-compaction.patch)，编入 `CONFIG_MTHP_COMPACTION`，仅支持 4 KiB 页、非 NUMA。**内核运行时默认关闭，不会主动打开 64 KiB 匿名页分配**，也不改变标准 THP 逐阶策略。系统框架可在启动后另行设置。
 
 ## 控制与回退
 

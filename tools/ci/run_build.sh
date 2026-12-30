@@ -26,8 +26,12 @@ validate_fixed_dependencies() {
 cache_paths() {
     local path
     validate_fixed_dependencies
-    [[ "${COMMON_SOURCE_DIR}" == sources/aosp_common_6.12.92_kmi6_2026-09_r22 ]] || \
+    [[ "${COMMON_SOURCE_DIR}" =~ ^sources/aosp_common_6\.12\.92_kmi6_2026-09_r([1-9][0-9]*)$ ]] || \
         fail "common 缓存路径不在固定范围: ${COMMON_SOURCE_DIR}"
+    if [[ -n "${COMMON_BRANCH:-}" ]]; then
+        [[ "${COMMON_BRANCH}" == "android16-6.12-2026-09_r${BASH_REMATCH[1]}" ]] || \
+            fail "common 缓存路径与固定标签不符: ${COMMON_SOURCE_DIR}"
+    fi
     [[ "${COMMON_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || fail 'common 缓存缺少固定提交'
     printf '%s\t%s\n' common "${COMMON_SOURCE_DIR}"
     [[ "${CI_TOOLCHAIN_NAME:-}" =~ ^ci-sm8850-[A-Za-z0-9._-]+$ ]] || fail '工具链缓存目录名无效'

@@ -12,7 +12,7 @@ AnyKernel3 刷机包只替换 `boot` 中的 `Image`，保留原有的 ramdisk、
 | --- | --- |
 | 目标系统 | HyperOS 4 `OS4.0.8.0.XPCCNXM` / Android 17 |
 | 内核 | Linux 6.12.92 · arm64 · 4 KiB 页 |
-| GKI 基线 | [AOSP kernel/common](https://android.googlesource.com/kernel/common) · `android16-6.12-2026-09_r22` · KMI generation 6 |
+| GKI 基线 | [AOSP kernel/common](https://android.googlesource.com/kernel/common) · `android16-6.12-2026-09_r28` · KMI generation 6 |
 | 设备适配参考 | [小米公开源码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/popsicle-w-oss) · `popsicle-w-oss` |
 
 基线名称中的 `android16` 指 GKI 分支，目标系统为 Android 17。
@@ -21,7 +21,7 @@ AnyKernel3 刷机包只替换 `boot` 中的 `Image`，保留原有的 ramdisk、
 
 - **原厂模块兼容性**：构建时按目标 OTA 核对模块依赖、符号版本和导出冲突。Rust Binder 内置于内核，屏蔽 ROM 中的同名模块，避免重复加载。
 - **设备适配**：调整 [DDR MEMLAT 与调度模块的初始化顺序](docs/BUILDING.md#小米-17-ddr-绑定验收)，缓解并行加载时的注册竞争。对符合条件的 [USB OTG 链路](docs/BUILDING.md#usb-otg-主机验收)解除主机侧 Gen1 限制，无需外置解锁模块；实际速率取决于主机、线材和外设。
-- **权限与存储保护**：内置 KernelSU（32772 / UAPI 7）和 SUSFS v2.4.0，配套官方 KernelSU Manager。Baseband Guard 限制对基带及关键块设备的写入。保留 SELinux、seccomp 和 CFI。
+- **权限与存储保护**：内置 KernelSU（32788 / UAPI 7）和 SUSFS v2.4.0，配套官方 KernelSU Manager。Baseband Guard 限制对基带及关键块设备的写入。保留 SELinux、seccomp 和 CFI。
 - **网络支持**：内核默认使用 CUBIC，另支持 BBR v1、FQ 和 IPSet 7.24。[extra-modules](https://github.com/LunaKernel/extra-modules) 以独立的 KernelSU 模块提供 IPSet 用户态工具。
 - **编译优化与上游修复**：针对 Oryon-1 调优，结合 AutoFDO 和 ExtTSP 优化热点代码布局。从 AOSP、Linux stable 和主线回移文件系统、内存管理、调度、块层、网络及安全修复。
 
