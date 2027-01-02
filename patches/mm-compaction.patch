@@ -508,7 +508,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
  
  		if (status == COMPACT_SUCCESS) {
  			compaction_defer_reset(zone, cc.order, false);
-@@ -3264,6 +3406,59 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
+@@ -3264,6 +3406,71 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
  	wake_up_interruptible(&pgdat->kcompactd_wait);
  }
  
@@ -554,6 +554,18 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
 +		}
 +	}
 +
++	/* Keep the pass cancelled while PCP frees re-enter the buddy. */
++	if (status == COMPACT_PARTIAL_SKIPPED && !kthread_should_stop() &&
++	    !freezing(current) && !READ_ONCE(pgdat->kcompactd_max_order) &&
++	    !READ_ONCE(pgdat->proactive_compact_trigger) && !kswapd_is_running(pgdat)) {
++		spin_lock_irqsave(&zone->lock, flags);
++		allowed = mthp_state == MTHP_CANCELLED && mthp_compact_mode == 1 &&
++			!mthp_busy_locked() &&
++			mthp_short(&mthp_stock[ZONE_NORMAL], mthp_low_threshold, mthp_ratio);
++		spin_unlock_irqrestore(&zone->lock, flags);
++		if (allowed)
++			drain_all_pages(zone);
++	}
 +	/* A failed or vetoed pass must not turn every free into a wakeup. */
 +	spin_lock_irqsave(&zone->lock, flags);
 +	stock = mthp_stock[ZONE_NORMAL];
@@ -568,7 +580,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
  /*
   * The background compaction daemon, started as a kernel thread
   * from the init process.
-@@ -3286,6 +3481,7 @@ static int kcompactd(void *p)
+@@ -3286,6 +3493,7 @@ static int kcompactd(void *p)
  
  	pgdat->kcompactd_max_order = 0;
  	pgdat->kcompactd_highest_zoneidx = pgdat->nr_zones - 1;
@@ -576,7 +588,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
  
  	while (!kthread_should_stop()) {
  		unsigned long pflags;
-@@ -3304,7 +3500,12 @@ static int kcompactd(void *p)
+@@ -3304,7 +3512,12 @@ static int kcompactd(void *p)
  			trace_android_vh_async_psi_bypass(&bypass);
  			if (!bypass)
  				psi_memstall_enter(&pflags);
@@ -590,7 +602,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
  			if (!bypass)
  				psi_memstall_leave(&pflags);
  			/*
-@@ -3341,6 +3542,7 @@ static int kcompactd(void *p)
+@@ -3341,6 +3554,7 @@ static int kcompactd(void *p)
  			pgdat->proactive_compact_trigger = false;
  	}
  
@@ -598,7 +610,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
  	current->flags &= ~PF_KCOMPACTD;
  
  	return 0;
-@@ -3459,6 +3661,95 @@ static struct ctl_table vm_compaction[] = {
+@@ -3459,6 +3673,95 @@ static struct ctl_table vm_compaction[] = {
  	},
  };
  
@@ -694,7 +706,7 @@ index 8351038883fc729ff88f7fd02d2e925e544cd69a..dddde58927e7b56c84eb2052b9152498
  static int __init kcompactd_init(void)
  {
  	int nid;
-@@ -3475,7 +3766,13 @@ static int __init kcompactd_init(void)
+@@ -3475,7 +3778,13 @@ static int __init kcompactd_init(void)
  	for_each_node_state(nid, N_MEMORY)
  		kcompactd_run(nid);
  	register_sysctl_init("vm", vm_compaction);

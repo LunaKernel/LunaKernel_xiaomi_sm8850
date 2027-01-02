@@ -110,7 +110,9 @@ static int kstrtoint(const char *s, int base, int *out) {
 static pg_data_t node;
 static unsigned long jiffies;
 static int wakes, runs;
-static bool locked, stopping, frozen, reclaim, releasing_from_reclaim, cancel;
+static bool locked, stopping, frozen, reclaim, releasing_from_reclaim;
+static int drains, cancel;
+static void drain_all_pages(struct zone *);
 static bool populated = true, permit = true;
 static enum compact_result compact_zone(struct compact_control *, void *, bool);
 '''
@@ -138,6 +140,12 @@ static void release(struct zone *z) {
     mthp_after_free(z);
     spin_unlock_irqrestore(&z->lock, flags);
 }
+static void drain_all_pages(struct zone *z) {
+    assert(!locked && z == &node.node_zones[1] && mthp_state == MTHP_CANCELLED);
+    drains++;
+    release(z);
+    assert(!mthp_pending());
+}
 static enum compact_result compact_zone(struct compact_control *cc, void *cap, bool targeted) {
     assert(!locked && targeted && !cap && cc->order == 4 && cc->zone == &node.node_zones[1]);
     assert(mthp_finished(cc) == COMPACT_CONTINUE);
@@ -147,7 +155,20 @@ static enum compact_result compact_zone(struct compact_control *cc, void *cap, b
     assert(mthp_finished(cc) == COMPACT_PARTIAL_SKIPPED);
     node.kcompactd_max_order = 0;
     if (cancel) {
-        mode(1); mode(2); release(cc->zone);
+        mode(1);
+        switch (cancel) {
+        case 1: mode(2); break;
+        case 2: mode(0); break;
+        case 3: mthp_stock[1].large = 2048; break;
+        case 4: reclaim = true; break;
+        case 5: node.kcompactd_max_order = 9; break;
+        case 6: for (int i = 0; i < 202; ++i) mthp_note_alloc(); break;
+        case 7: frozen = true; break;
+        case 8: stopping = true; break;
+        case 9: node.proactive_compact_trigger = true; break;
+        case 10: break;
+        }
+        release(cc->zone);
         assert(mthp_state == MTHP_CANCELLED && mthp_finished(cc) == COMPACT_PARTIAL_SKIPPED);
         return COMPACT_PARTIAL_SKIPPED;
     }
@@ -218,9 +239,17 @@ int main(void) {
         release(z); assert(!mthp_pending()); jiffies += 125;
     }
     assert(node.kcompactd_max_order == 9); node.kcompactd_max_order = 0;
-    cancel = true; release(z); mthp_do_work(&node); assert(runs == 1 && !mthp_pending());
-    jiffies += 125; cancel = false; release(z); mthp_do_work(&node);
-    assert(runs == 2 && mthp_state == MTHP_IDLE);
+    for (cancel = 1; cancel <= 10; ++cancel) {
+        release(z); mthp_do_work(&node);
+        assert(runs == cancel && mthp_state == MTHP_IDLE && drains == (cancel == 10));
+        reclaim = frozen = stopping = node.proactive_compact_trigger = false;
+        node.kcompactd_max_order = 0;
+        stock->large = 2032;
+        mode(2); release(z); assert(!mthp_pending());
+        jiffies += 125;
+    }
+    cancel = 0; release(z); mthp_do_work(&node);
+    assert(runs == 11 && !mthp_pending() && drains == 1 && mthp_state == MTHP_IDLE);
     jiffies += 125; release(z); assert(!mthp_pending());
     mthp_set_online(&node, false); assert(mthp_state == MTHP_OFFLINE && !locked);
 }
